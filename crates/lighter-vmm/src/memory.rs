@@ -430,10 +430,18 @@ impl GuestMemory {
         Ok(true)
     }
 
-    /// Finish demand regions without waiting for guest accesses. Publication
+    /// Prepare base RAM at boot and hotplug blocks as the guest plugs them. Publication
     /// happens after the final preparation lock is released. Ready chunks are
     /// never replaced, including chunks reclaimed while this worker runs.
-    pub(crate) fn prepare_remaining(&self, shutdown: &AtomicBool) -> Result<()> {
+    pub(crate) fn prepare_remaining(
+        &self,
+        shutdown: &AtomicBool,
+        hotplug: Option<&crate::virtio::mem::MemState>,
+    ) -> Result<()> {
+        use crate::virtio::mem::BLOCK_SIZE;
+
+        let mut boot = Some(crate::boot_timing::Phase::new("memory_background"));
+
         for region in &self.regions {
             let Some(demand) = &region.demand else {
                 continue;
@@ -443,13 +451,30 @@ impl GuestMemory {
             }
             let started = std::time::Instant::now();
             let mut worker_bytes = 0;
-            for index in 0..demand.ready.len() {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(());
+            let range = hotplug.filter(|state| state.addr() == region.gpa);
+            // Waiting for future plugs must not extend the boot measurement.
+            if range.is_some() {
+                drop(boot.take());
+            }
+            const CHUNKS: usize = BLOCK_SIZE as usize / DEMAND_CHUNK;
+            let mut prepared = vec![false; demand.ready.len().div_ceil(CHUNKS)];
+            for next in 0..prepared.len() {
+                let index = match range {
+                    Some(state) => match state.next_plugged(&prepared) {
+                        Some(index) => index,
+                        None => return Ok(()),
+                    },
+                    None => next,
+                };
+                for chunk in index * CHUNKS..((index + 1) * CHUNKS).min(demand.ready.len()) {
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if self.prepare_demand_chunk(region, chunk)? {
+                        worker_bytes += DEMAND_CHUNK.min(region.len - chunk * DEMAND_CHUNK);
+                    }
                 }
-                if self.prepare_demand_chunk(region, index)? {
-                    worker_bytes += DEMAND_CHUNK.min(region.len - index * DEMAND_CHUNK);
-                }
+                prepared[index] = true;
             }
             // A ready flag can be observed just before its preparer unlocks.
             // Drain those critical sections before publishing the fast path.
@@ -1072,7 +1097,7 @@ mod tests {
             .unwrap();
         mem.write_u64(base, 0xfeed).unwrap();
         let shutdown = AtomicBool::new(true);
-        mem.prepare_remaining(&shutdown).unwrap();
+        mem.prepare_remaining(&shutdown, None).unwrap();
         assert!(
             !mem.regions[0]
                 .demand
@@ -1083,7 +1108,7 @@ mod tests {
         );
         shutdown.store(false, Ordering::Release);
         std::thread::scope(|scope| {
-            scope.spawn(|| mem.prepare_remaining(&shutdown).unwrap());
+            scope.spawn(|| mem.prepare_remaining(&shutdown, None).unwrap());
             scope.spawn(|| {
                 // Disjoint live bytes must survive both preparation and release.
                 for _ in 0..100 {
@@ -1121,7 +1146,7 @@ mod tests {
         RELEASE_SPANS.with(|spans| assert_eq!(*spans.borrow(), vec![length]));
         assert_eq!(mem.read_u64(free).unwrap(), 0);
         mem.write_u64(free, 0x1234).unwrap();
-        mem.prepare_remaining(&shutdown).unwrap();
+        mem.prepare_remaining(&shutdown, None).unwrap();
         assert_eq!(mem.read_u64(free).unwrap(), 0x1234);
     }
 
@@ -1370,7 +1395,10 @@ mod tests {
         };
         if mode == 3 {
             std::thread::scope(|scope| {
-                scope.spawn(|| mem.prepare_remaining(&AtomicBool::new(false)).unwrap());
+                scope.spawn(|| {
+                    mem.prepare_remaining(&AtomicBool::new(false), None)
+                        .unwrap()
+                });
                 touch(1);
             });
             assert!(
