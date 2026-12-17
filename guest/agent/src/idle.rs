@@ -61,11 +61,12 @@ pub fn sample_us(horizon_secs: u64) -> u64 {
 /// `System RAM` start to the highest end in `/proc/iomem`, the virtio-mem
 /// device's parent resource included, so the range is covered whether it
 /// is plugged now or later (DAMON skips frames that are not online).
-pub fn span(iomem: &str) -> Option<(u64, u64)> {
+pub fn span(iomem: &str, mem_device: Option<&str>) -> Option<(u64, u64)> {
     let mut span: Option<(u64, u64)> = None;
     for line in iomem.lines() {
         let Some((range, name)) = line.split_once(" : ") else { continue };
-        if !name.starts_with("System RAM") {
+        // Before the first plug only the parent (e.g. virtio6) names the range.
+        if !name.starts_with("System RAM") && Some(name) != mem_device {
             continue;
         }
         let Some((start, end)) = range.trim().split_once('-') else { continue };
@@ -84,8 +85,8 @@ pub fn span(iomem: &str) -> Option<(u64, u64)> {
 
 /// The sysfs writes that set the pass up, in order, relative to `root`
 /// (DAMON's `admin` directory). `None` when there is no RAM to pass over.
-pub fn configuration(root: &str, horizon_secs: u64, iomem: &str) -> Option<Vec<(String, String)>> {
-    let (start, end) = span(iomem)?;
+pub fn configuration(root: &str, horizon_secs: u64, iomem: &str, mem_device: Option<&str>) -> Option<Vec<(String, String)>> {
+    let (start, end) = span(iomem, mem_device)?;
     let horizon_us = horizon_secs * 1_000_000;
     let ctx = format!("{root}/kdamonds/0/contexts/0");
     let scheme = format!("{ctx}/schemes/0");
@@ -175,11 +176,11 @@ impl Idle {
     /// Configures and starts the pass, or says once why it could not
     /// (`horizon_secs` 0 leaves DAMON alone; a kernel without it gets the
     /// line and 0.5.6's behaviour).
-    pub fn start(horizon_secs: u64) -> Idle {
-        Self::start_at(ADMIN, "/proc/iomem", horizon_secs)
+    pub fn start(horizon_secs: u64, mem_device: Option<&str>) -> Idle {
+        Self::start_at(ADMIN, "/proc/iomem", horizon_secs, mem_device)
     }
 
-    fn start_at(root: &str, iomem_path: &str, horizon_secs: u64) -> Idle {
+    fn start_at(root: &str, iomem_path: &str, horizon_secs: u64, mem_device: Option<&str>) -> Idle {
         let mut idle = Idle {
             horizon_secs,
             pending: Arc::new(AtomicU64::new(0)),
@@ -193,7 +194,7 @@ impl Idle {
             return idle;
         }
         let iomem = std::fs::read_to_string(iomem_path).unwrap_or_default();
-        let Some(writes) = configuration(root, horizon_secs, &iomem) else {
+        let Some(writes) = configuration(root, horizon_secs, &iomem, mem_device) else {
             println!("AGENT idle: DAMON unavailable (no System RAM in iomem)");
             return idle;
         };
@@ -254,9 +255,19 @@ c0000000-c000ffff : virtio-mmio
 
     #[test]
     fn the_span_covers_the_base_and_the_whole_range() {
-        assert_eq!(span(IOMEM), Some((0x4000_0000, 0x5_0000_0000)));
-        assert_eq!(span("00000000-3fffffff : reserved\n"), None);
-        assert_eq!(span(""), None);
+        assert_eq!(span(IOMEM, None), Some((0x4000_0000, 0x5_0000_0000)));
+        assert_eq!(span("00000000-3fffffff : reserved\n", None), None);
+        assert_eq!(span("", None), None);
+    }
+
+    #[test]
+    fn the_idle_pass_covers_the_range_before_the_first_block_is_plugged() {
+        let iomem = "40000000-bfffffff : System RAM
+c0000000-13fffffff : virtio6
+140000000-14fffffff : virtio7
+";
+        assert_eq!(span(iomem, None), Some((0x4000_0000, 0xc000_0000)));
+        assert_eq!(span(iomem, Some("virtio6")), Some((0x4000_0000, 0x1_4000_0000)));
     }
 
     #[test]
@@ -273,7 +284,7 @@ c0000000-c000ffff : virtio-mmio
 
     #[test]
     fn the_configuration_is_one_pageout_scheme_with_three_filters_in_order() {
-        let writes = configuration("/d", 3600, IOMEM).unwrap();
+        let writes = configuration("/d", 3600, IOMEM, None).unwrap();
         let get = |p: &str| writes.iter().find(|(k, _)| k == &format!("/d/{p}")).map(|(_, v)| v.as_str());
         assert_eq!(get("kdamonds/0/contexts/0/operations"), Some("paddr"));
         assert_eq!(get("kdamonds/0/contexts/0/monitoring_attrs/intervals/sample_us"), Some("72000000"));
@@ -306,11 +317,11 @@ c0000000-c000ffff : virtio-mmio
 
     #[test]
     fn a_short_horizon_scales_the_sampling_and_no_ram_means_no_configuration() {
-        let writes = configuration("/d", 40, IOMEM).unwrap();
+        let writes = configuration("/d", 40, IOMEM, None).unwrap();
         let get = |p: &str| writes.iter().find(|(k, _)| k == &format!("/d/{p}")).map(|(_, v)| v.as_str());
         assert_eq!(get("kdamonds/0/contexts/0/monitoring_attrs/intervals/sample_us"), Some("10000000"));
         assert_eq!(get("kdamonds/0/contexts/0/schemes/0/apply_interval_us"), Some("40000000"));
-        assert!(configuration("/d", 40, "").is_none());
+        assert!(configuration("/d", 40, "", None).is_none());
     }
 
     #[test]
@@ -326,10 +337,10 @@ c0000000-c000ffff : virtio-mmio
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.to_str().unwrap();
-        let idle = Idle::start_at(root, "/nonexistent", 3600);
+        let idle = Idle::start_at(root, "/nonexistent", 3600, None);
         assert!(!idle.running());
         assert_eq!(idle.take(), None);
-        let idle = Idle::start_at(root, "/nonexistent", 0);
+        let idle = Idle::start_at(root, "/nonexistent", 0, None);
         assert!(!idle.running());
         std::fs::remove_dir_all(&dir).unwrap();
     }

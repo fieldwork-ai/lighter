@@ -263,7 +263,8 @@ fn bound_container_cache() {
     // driver, and a fixed machine taken for a range offered its spare to the
     // balloon below eight gigabytes and throttled its containers (m6, the
     // M1, 2026-09-25).
-    let dynamic = virtio_mem_bound();
+    let mem_device = virtio_mem_device();
+    let dynamic = mem_device.is_some();
     let containers = "/sys/fs/cgroup/docker";
     // A bound on the containers' cache while they work, on guests with the
     // RAM for it: a quarter of RAM from eight gigabytes up, none below, and
@@ -341,7 +342,10 @@ fn bound_container_cache() {
     let mut idle_trim = IdleTrim::default();
     // The hourly pass over idle page cache (`idle.rs`); `lighter.idle_age=<s>`
     // shortens the hour for the gate, 0 leaves it off.
-    let idle = idle::Idle::start(cmdline_value("lighter.idle_age").unwrap_or(idle::IDLE_HORIZON_SECS));
+    let idle = idle::Idle::start(
+        cmdline_value("lighter.idle_age").unwrap_or(idle::IDLE_HORIZON_SECS),
+        mem_device.as_deref(),
+    );
     // The loop that keeps the containers' cache near their working set
     // while they run (`warm.rs`): the one policy here that does not wait
     // for them to stop. The floors are the trims' resting levels, so what
@@ -851,14 +855,12 @@ fn psi_avg10(text: &str, line: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Whether a virtio-mem device is bound: its driver's directory holds a link
-/// per device (`virtio3`), beside `bind`, `unbind` and `module`.
-fn virtio_mem_bound() -> bool {
-    std::fs::read_dir("/sys/bus/virtio/drivers/virtio_mem").is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("virtio"))
-    })
+/// The bound device's name in /proc/iomem, beside bind, unbind and module in sysfs.
+fn virtio_mem_device() -> Option<String> {
+    std::fs::read_dir("/sys/bus/virtio/drivers/virtio_mem").ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .find(|name| name.starts_with("virtio"))
 }
 
 /// `MemAvailable`, in bytes.
