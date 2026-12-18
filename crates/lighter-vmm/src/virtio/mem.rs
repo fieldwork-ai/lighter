@@ -9,7 +9,8 @@
 //! (`requested_size`), and the guest plugs blocks in and out to match. Linux
 //! onlines a plugged block as ordinary memory and offlines an unplugged one,
 //! and with `MHP_MEMMAP_ON_MEMORY` a block's page array lives inside the
-//! block and leaves with it. What is not plugged costs the host nothing.
+//! block and leaves with it. Hybrid preparation starts on plug. Host mapping
+//! metadata can remain after unplug.
 //!
 //! One block is 128 MiB, the same as an arm64 Linux memory block with 4 KiB
 //! pages, so the driver runs in its big-block mode with one device block per
@@ -71,11 +72,9 @@ pub struct MemState {
     /// backing; demand mode can expose the range once first-access handlers
     /// are installed. Only this memory may be offered to Linux.
     available: AtomicU64,
-    preparation_cancelled: Mutex<bool>,
     preparation_changed: Condvar,
     plugged: AtomicU64,
-    /// One flag per block, set while the guest holds it.
-    blocks: Mutex<Vec<bool>>,
+    blocks: Mutex<Blocks>,
     /// When the offer last went up, as the process's monotonic
     /// milliseconds, or `u64::MAX` for never; a shrink waits a while after
     /// it (`MemControl::held`). The first offer, at boot, is not a growth:
@@ -88,6 +87,12 @@ pub struct MemState {
     /// the same milliseconds: how a growth it cannot make is told from one
     /// it is still making (`MemControl::plug_stalled`).
     plugged_at: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Blocks {
+    plugged: Vec<bool>,
+    cancelled: bool,
 }
 
 impl MemState {
@@ -103,10 +108,12 @@ impl MemState {
             region,
             requested: AtomicU64::new(Self::round(requested.min(region))),
             available: AtomicU64::new(region),
-            preparation_cancelled: Mutex::new(false),
             preparation_changed: Condvar::new(),
             plugged: AtomicU64::new(0),
-            blocks: Mutex::new(vec![false; (region / BLOCK_SIZE) as usize]),
+            blocks: Mutex::new(Blocks {
+                plugged: vec![false; (region / BLOCK_SIZE) as usize],
+                cancelled: false,
+            }),
             grown_at: AtomicU64::new(u64::MAX),
             changed_at: AtomicU64::new(0),
             plugged_at: AtomicU64::new(0),
@@ -154,12 +161,9 @@ impl MemState {
             return Ok(());
         }
         let deadline = std::time::Instant::now() + timeout;
-        let mut cancelled = self
-            .preparation_cancelled
-            .lock()
-            .expect("memory preparation poisoned");
+        let mut blocks = self.blocks.lock().expect("memory preparation poisoned");
         while self.available.load(Ordering::Acquire) != self.region {
-            if *cancelled {
+            if blocks.cancelled {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "machine stopped during memory preparation",
@@ -172,12 +176,32 @@ impl MemState {
                     "guest memory backing is not ready",
                 ));
             }
-            (cancelled, _) = self
+            (blocks, _) = self
                 .preparation_changed
-                .wait_timeout(cancelled, remaining)
+                .wait_timeout(blocks, remaining)
                 .expect("memory preparation poisoned");
         }
         Ok(())
+    }
+
+    /// The guest can plug blocks out of order. Never hold the device lock while mapping them.
+    pub(crate) fn next_plugged(&self, prepared: &[bool]) -> Option<usize> {
+        let mut blocks = self.blocks.lock().expect("virtio-mem blocks poisoned");
+        while !blocks.cancelled {
+            if let Some(index) = blocks
+                .plugged
+                .iter()
+                .zip(prepared)
+                .position(|(&on, &done)| on && !done)
+            {
+                return Some(index);
+            }
+            blocks = self
+                .preparation_changed
+                .wait(blocks)
+                .expect("virtio-mem blocks poisoned");
+        }
+        None
     }
 
     pub fn plugged_bytes(&self) -> u64 {
@@ -219,9 +243,9 @@ impl MemControl {
             .transport
             .lock()
             .expect("virtio-mem transport poisoned");
-        let _cancelled = self
+        let _blocks = self
             .state
-            .preparation_cancelled
+            .blocks
             .lock()
             .expect("memory preparation poisoned");
         assert!(bytes <= self.state.region && bytes.is_multiple_of(BLOCK_SIZE));
@@ -232,11 +256,11 @@ impl MemControl {
     }
 
     pub(crate) fn cancel_preparation(&self) {
-        *self
-            .state
-            .preparation_cancelled
+        self.state
+            .blocks
             .lock()
-            .expect("memory preparation poisoned") = true;
+            .expect("memory preparation poisoned")
+            .cancelled = true;
         self.state.preparation_changed.notify_all();
     }
 
@@ -489,6 +513,7 @@ impl Mem {
             .blocks
             .lock()
             .expect("virtio-mem blocks poisoned");
+        let blocks = &mut blocks.plugged;
         if kind != REQ_UNPLUG_ALL && (count == 0 || first + count > blocks.len()) {
             tracing::debug!(kind, addr, count, "virtio-mem: request past the range");
             return (RESP_ERROR, 0);
@@ -510,6 +535,7 @@ impl Mem {
                     return (RESP_NACK, 0);
                 }
                 blocks[span].fill(true);
+                self.state.preparation_changed.notify_all();
                 self.state.plugged.fetch_add(wanted, Ordering::Relaxed);
                 self.state
                     .plugged_at
@@ -652,7 +678,7 @@ impl VirtioDevice for Mem {
             .blocks
             .lock()
             .expect("virtio-mem blocks poisoned");
-        blocks.fill(false);
+        blocks.plugged.fill(false);
         self.state.plugged.store(0, Ordering::Relaxed);
         self.state
             .plugged_at
@@ -663,6 +689,42 @@ impl VirtioDevice for Mem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a signed test binary and Hypervisor.framework"]
+    fn hybrid_prepares_only_plugged_blocks() {
+        use crate::memory::HOST_PAGE;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let base = 1 << 30;
+        let size = 3 * BLOCK_SIZE;
+        let state = Arc::new(MemState::new(base, base, size, size));
+        let control = control_over(&state);
+        let mut memory = GuestMemory::new(Arc::new(lighter_hv::Vm::create().unwrap()));
+        memory.reserve_demand_region(base, size as usize).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let last = base + 2 * BLOCK_SIZE;
+        assert_eq!(plug(&state, 2).0, RESP_ACK);
+        memory.write_u64(last, 0xfeed).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| memory.prepare_remaining(&shutdown, Some(&state)).unwrap());
+            // Releasing an untouched page returns zero without faulting it in.
+            let page = HOST_PAGE as u64;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut released = 0;
+            while released == 0 && Instant::now() < deadline {
+                released = memory.release(last + BLOCK_SIZE - page, page).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            shutdown.store(true, Ordering::Release);
+            control.cancel_preparation();
+            worker.join().unwrap();
+            assert_eq!(released, page);
+        });
+        assert_eq!(memory.read_u64(last).unwrap(), 0xfeed);
+        assert_eq!(memory.release(base, 2 * BLOCK_SIZE).unwrap(), 0);
+    }
 
     #[test]
     fn backing_wait_requires_the_whole_range_and_shutdown_wakes_it() {

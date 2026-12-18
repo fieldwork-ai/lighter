@@ -978,10 +978,13 @@ impl Machine {
                     .name("memory-prepare".into())
                     .spawn(move || {
                         let prepare = || {
-                            let _phase = crate::boot_timing::Phase::new("memory_background");
                             if demand_ram {
-                                return memory.prepare_remaining(&ctx.shutdown);
+                                return memory.prepare_remaining(
+                                    &ctx.shutdown,
+                                    control.as_ref().map(|mem| mem.state()),
+                                );
                             }
+                            let _phase = crate::boot_timing::Phase::new("memory_background");
                             let control = control.expect("deferred memory control");
                             let mut ready = 0;
                             while ready < control.state().region_bytes() {
