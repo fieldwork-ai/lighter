@@ -54,6 +54,28 @@ impl Finding {
             warn: true,
         }
     }
+
+    /// Whether the machine cannot start until this is put right. The rest
+    /// are faults it runs in spite of.
+    pub(crate) fn blocks_start(&self) -> bool {
+        !self.ok
+            && !matches!(
+                self.what.as_str(),
+                "docker client"
+                    | "docker context"
+                    | "machine"
+                    | "rosetta"
+                    // Starting is what mends an agent naming a release that
+                    // has gone (`service::start_registered`), and one that
+                    // cannot be mended only matters at login.
+                    | "login agent"
+                    | "lighter.sh/gpu"
+                    | "lighter.sh/ane"
+                    | "lighter.sh/metal"
+                    | "lighter.sh/video"
+                    | "local network"
+            )
+    }
 }
 
 /// Runs every check.
@@ -132,7 +154,13 @@ pub fn run() -> Vec<Finding> {
         Err(e) => Finding::bad("guest filesystem", e.to_string(), "set LIGHTER_GUEST_DIR"),
     });
 
-    match crate::service::configured_executable() {
+    // The agent starts the default home's machine and no other.
+    let agent = if paths::is_default_home() {
+        crate::service::configured_executable()
+    } else {
+        Ok(None)
+    };
+    match agent {
         Ok(None) => {}
         Ok(Some(exe)) if exe.exists() => {
             findings.push(Finding::good("login agent", exe.display().to_string()))
@@ -811,6 +839,15 @@ fn published_ports(unforwarded: &[crate::storage_status::Unforwarded]) -> Vec<Fi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A login agent left naming a deleted release stopped every `lighter
+    /// start`, including the one that would have mended it.
+    #[test]
+    fn a_stale_login_agent_does_not_stop_a_start() {
+        assert!(!Finding::bad("login agent", "gone", "").blocks_start());
+        assert!(Finding::bad("guest kernel", "missing", "").blocks_start());
+        assert!(!Finding::good("guest kernel", "there").blocks_start());
+    }
 
     fn unforwarded(
         port: u16,

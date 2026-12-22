@@ -2,11 +2,13 @@
 //! plugin execution provider but has loaded custom operator libraries since
 //! long before.
 //!
-//! `lighter_ane_wrap` turns a model into one node, `lighter.ane:Model`, with
-//! the original model as its attribute and the original's inputs and outputs
-//! as its own. `RegisterCustomOps` (what `register_custom_ops_library` calls)
-//! registers that op; its kernel sends the embedded model to the host, bound
-//! to the first run's shapes, and every run through it, exactly as the plugin
+//! `lighter_ane_wrap_file` turns a model into one node, `lighter.ane:Model`,
+//! that names the model's file, with the original's inputs and outputs as its
+//! own; `lighter_ane_wrap` makes one that carries the model itself, for a
+//! model that is in no file, and costs the container ONNX Runtime's copies
+//! of it. `RegisterCustomOps` (what `register_custom_ops_library` calls)
+//! registers that op; its kernel sends the model to the host, bound to the
+//! first run's shapes, and every run through it, exactly as the plugin
 //! provider's fused node does (`crate::compute`). The host runs the whole
 //! model, so nothing is split between the container and the host: the host's
 //! own CPU provider takes what CoreML will not.
@@ -16,6 +18,7 @@
 //! loads it; the struct layout it reads is a prefix of 1.23's.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
@@ -23,8 +26,9 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use crate::ort_sys::*;
-use crate::pb::{bytes_of, Pb, Reader, Value};
-use crate::{api, compute, fail, Input, Lock, Serialized, Session, API};
+use crate::model::{self, Refusal};
+use crate::pb::Rope;
+use crate::{api, compute, cstring, sys, Lock, Session, Source, API};
 
 /// The C API this path asks for. Everything reachable from it (`compute`
 /// included) must be in 1.16's table, whose 266 entries end at
@@ -35,142 +39,40 @@ const API_VERSION: u32 = 16;
 const API_16_ENTRIES: usize = 266;
 const DOMAIN: &[u8] = b"lighter.ane\0";
 const OP: &[u8] = b"Model\0";
-const ATTRIBUTE: &[u8] = b"model\0";
+/// The attributes: the model, or its file's path and what was in it.
+pub const MODEL: &[u8] = b"model\0";
+const PATH: &[u8] = b"path\0";
+const FINGERPRINT: &[u8] = b"fingerprint\0";
 
-// ---------------- the model, taken apart and wrapped ----------------
+// ---------------- wrapping ----------------
 
-/// Why a model cannot be wrapped: `lighter_ane_wrap` returns these negated.
-#[derive(Debug, PartialEq, Eq)]
-#[repr(i32)]
-enum Refusal {
-    NotOnnx = 1,
-    /// Weights kept in files beside the model, which the host cannot see.
-    ExternalData = 2,
+fn bare(name: &'static [u8]) -> &'static [u8] {
+    &name[..name.len() - 1]
 }
 
-struct Parts<'a> {
-    /// ModelProto fields other than the graph, as they were.
-    model_rest: Vec<&'a [u8]>,
-    /// GraphProto fields other than its inputs, as they were.
-    graph_rest: Vec<&'a [u8]>,
-    /// The inputs a caller feeds (initializers listed as inputs are not).
-    inputs: Vec<&'a [u8]>,
-    outputs: Vec<&'a [u8]>,
-}
-
-fn parts(model: &[u8]) -> Result<Parts<'_>, Refusal> {
-    let mut model_rest = Vec::new();
-    let mut graph = None;
-    let mut read = 0;
-    for f in Reader::new(model) {
-        read += f.raw.len();
-        match (f.number, f.value) {
-            (7, Value::Bytes(g)) => graph = Some(g),
-            _ => model_rest.push(f.raw),
-        }
-    }
-    // A reader stops at the first thing that is not protobuf, so bytes left
-    // over mean these were never a model.
-    let graph = graph.filter(|_| read == model.len()).ok_or(Refusal::NotOnnx)?;
-    let tensors: Vec<&[u8]> = Reader::new(graph)
-        .filter(|f| f.number == 5)
-        .filter_map(|f| match f.value {
-            Value::Bytes(t) => Some(t),
-            _ => None,
-        })
-        .collect();
-    // TensorProto.data_location (14) is EXTERNAL (1).
-    if tensors.iter().any(|t| Reader::new(t).any(|f| f.number == 14 && matches!(f.value, Value::Varint(1)))) {
-        return Err(Refusal::ExternalData);
-    }
-    let initializers: Vec<&[u8]> = tensors.iter().filter_map(|t| bytes_of(t, 8)).collect();
-    let (mut graph_rest, mut inputs, mut outputs) = (Vec::new(), Vec::new(), Vec::new());
-    for f in Reader::new(graph) {
-        match (f.number, &f.value) {
-            (11, Value::Bytes(vi)) => {
-                if !bytes_of(vi, 1).is_some_and(|n| initializers.contains(&n)) {
-                    inputs.push(*vi);
-                }
-            }
-            (12, Value::Bytes(vi)) => {
-                outputs.push(*vi);
-                graph_rest.push(f.raw);
-            }
-            _ => graph_rest.push(f.raw),
-        }
-    }
-    if outputs.is_empty() {
-        return Err(Refusal::NotOnnx);
-    }
-    Ok(Parts { model_rest, graph_rest, inputs, outputs })
-}
-
-/// A ValueInfoProto's name, element type and rank.
-fn input(vi: &[u8]) -> Option<Input> {
-    let tensor = bytes_of(bytes_of(vi, 2)?, 1)?;
-    let element_type = Reader::new(tensor).find_map(|f| match f.value {
-        Value::Varint(t) if f.number == 1 => Some(t as u32),
-        _ => None,
-    })?;
-    let rank = bytes_of(tensor, 2).map_or(0, |shape| Reader::new(shape).filter(|f| f.number == 1).count());
-    Some(Input { name: bytes_of(vi, 1)?.to_vec(), element_type, rank })
-}
-
-/// The model as the plugin provider serialises a graph: everything but the
-/// inputs, which `finish_model` adds bound to a run's shapes.
-fn serialized(model: &[u8]) -> Option<Serialized> {
-    let p = parts(model).ok()?;
-    let mut graph = Pb::new();
-    for raw in &p.graph_rest {
-        graph.0.extend_from_slice(raw);
-    }
-    let mut m = Pb::new();
-    for raw in &p.model_rest {
-        m.0.extend_from_slice(raw);
-    }
-    m.msg(7, graph);
-    let inputs = p.inputs.iter().map(|vi| input(vi)).collect::<Option<Vec<_>>>()?;
-    Some(Serialized { model_without_inputs: m.0, inputs })
-}
-
-/// The one-node model that stands for `model`.
+/// The one-node model that carries `model`.
 fn wrap(model: &[u8]) -> Result<Vec<u8>, Refusal> {
-    let p = parts(model)?;
-    let mut node = Pb::new();
-    for vi in &p.inputs {
-        node.bytes(1, bytes_of(vi, 1).ok_or(Refusal::NotOnnx)?);
-    }
-    for vi in &p.outputs {
-        node.bytes(2, bytes_of(vi, 1).ok_or(Refusal::NotOnnx)?);
-    }
-    node.bytes(3, b"lighter_ane");
-    node.bytes(4, &OP[..OP.len() - 1]);
-    let mut attr = Pb::new();
-    attr.bytes(1, &ATTRIBUTE[..ATTRIBUTE.len() - 1]);
-    attr.bytes(4, model);
-    attr.int(20, 3); // AttributeProto.STRING
-    node.msg(5, attr);
-    node.bytes(7, &DOMAIN[..DOMAIN.len() - 1]);
+    Ok(model::parts(model)?.node(bare(DOMAIN), bare(OP), &[(bare(MODEL), model)])?.to_vec())
+}
 
-    let mut graph = Pb::new();
-    graph.msg(1, node);
-    graph.bytes(2, b"lighter_ane");
-    for vi in &p.inputs {
-        graph.bytes(11, vi);
+/// The one-node model that names the file `model` was read from.
+fn wrap_file(model: &[u8], path: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let fingerprint = model::fingerprint(model);
+    let attributes = [(bare(PATH), path), (bare(FINGERPRINT), fingerprint.as_bytes())];
+    let node: Rope = model::parts(model)?.node(bare(DOMAIN), bare(OP), &attributes)?;
+    Ok(node.to_vec())
+}
+
+unsafe fn give(wrapped: Result<Vec<u8>, Refusal>, out: *mut *mut u8, out_len: *mut usize) -> c_int {
+    let wrapped = match wrapped {
+        Ok(w) => w.into_boxed_slice(),
+        Err(refusal) => return -(refusal as c_int),
+    };
+    unsafe {
+        *out_len = wrapped.len();
+        *out = Box::into_raw(wrapped) as *mut u8;
     }
-    for vi in &p.outputs {
-        graph.bytes(12, vi);
-    }
-    let mut m = Pb::new();
-    for raw in &p.model_rest {
-        m.0.extend_from_slice(raw);
-    }
-    let mut opset = Pb::new();
-    opset.bytes(1, &DOMAIN[..DOMAIN.len() - 1]);
-    opset.int(2, 1);
-    m.msg(8, opset);
-    m.msg(7, graph);
-    Ok(m.0)
+    0
 }
 
 /// Wraps the ONNX model at `model` (`len` bytes) into `*out` (`*out_len`
@@ -178,16 +80,19 @@ fn wrap(model: &[u8]) -> Result<Vec<u8>, Refusal> {
 /// not an ONNX model; -2 for a model whose weights are in external files.
 #[no_mangle]
 pub unsafe extern "C" fn lighter_ane_wrap(model: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize) -> c_int {
-    let wrapped = match wrap(unsafe { core::slice::from_raw_parts(model, len) }) {
-        Ok(w) => w,
-        Err(refusal) => return -(refusal as c_int),
-    };
-    let wrapped = wrapped.into_boxed_slice();
-    unsafe {
-        *out_len = wrapped.len();
-        *out = Box::into_raw(wrapped) as *mut u8;
-    }
-    0
+    unsafe { give(wrap(core::slice::from_raw_parts(model, len)), out, out_len) }
+}
+
+/// Wraps the ONNX model in the file at `path`, which is read again when the
+/// model first runs, and must be there and the same. As `lighter_ane_wrap`,
+/// and -3 for a file that cannot be read.
+#[no_mangle]
+pub unsafe extern "C" fn lighter_ane_wrap_file(path: *const c_char, out: *mut *mut u8, out_len: *mut usize) -> c_int {
+    let path = unsafe { core::ffi::CStr::from_ptr(path) };
+    let wrapped = sys::read_file(path.to_bytes_with_nul())
+        .ok_or(Refusal::Unreadable)
+        .and_then(|model| wrap_file(&model, path.to_bytes()));
+    unsafe { give(wrapped, out, out_len) }
 }
 
 #[no_mangle]
@@ -196,6 +101,36 @@ pub unsafe extern "C" fn lighter_ane_free(p: *mut u8, len: usize) {
 }
 
 // ---------------- the op ----------------
+
+/// A node's attributes, for as long as its kernel lives.
+pub struct Attributes(*mut OrtKernelInfo);
+
+impl Attributes {
+    pub fn string(&self, name: &'static [u8]) -> Result<Vec<u8>, String> {
+        let a = api();
+        let get = |to: *mut c_char, size: &mut usize| {
+            let st = unsafe { (a.KernelInfoGetAttribute_string.unwrap())(self.0, name.as_ptr() as *const c_char, to, size) };
+            if st.is_null() {
+                return Ok(());
+            }
+            unsafe { (a.ReleaseStatus.unwrap())(st) };
+            Err(crate::text(format_args!("lighter.ane:Model has no attribute {}", String::from_utf8_lossy(bare(name)))))
+        };
+        let mut size = 0usize;
+        get(ptr::null_mut(), &mut size)?;
+        let mut value = alloc::vec![0u8; size];
+        get(value.as_mut_ptr() as *mut c_char, &mut size)?;
+        // The size counts a terminating NUL the attribute's bytes do not have.
+        value.truncate(size.saturating_sub(1));
+        Ok(value)
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe { (api().ReleaseKernelInfo.unwrap())(self.0) }
+    }
+}
 
 struct Kernel {
     lock: Lock,
@@ -227,27 +162,15 @@ unsafe extern "C" fn op_heterogeneous(_: *const OrtCustomOp) -> c_int {
     0
 }
 
-unsafe extern "C" fn op_create_kernel(_: *const OrtCustomOp, a: *const OrtApi, info: *const OrtKernelInfo, kernel: *mut *mut c_void) -> OrtStatusPtr {
-    let get = unsafe { (*a).KernelInfoGetAttribute_string.unwrap() };
-    let mut size = 0usize;
-    let st = unsafe { get(info, ATTRIBUTE.as_ptr() as *const c_char, ptr::null_mut(), &mut size) };
-    if !st.is_null() {
-        return st;
-    }
-    let mut model = alloc::vec![0u8; size];
-    let st = unsafe { get(info, ATTRIBUTE.as_ptr() as *const c_char, model.as_mut_ptr() as *mut c_char, &mut size) };
-    if !st.is_null() {
-        return st;
-    }
-    // The size counts a terminating NUL the attribute's bytes do not have.
-    model.truncate(size.saturating_sub(1));
-    let Some(serialized) = serialized(&model) else {
-        return fail("lighter.ane:Model does not carry an ONNX model");
+unsafe extern "C" fn op_create_kernel(_: *const OrtCustomOp, _: *const OrtApi, info: *const OrtKernelInfo, kernel: *mut *mut c_void) -> OrtStatusPtr {
+    let mut own: *mut OrtKernelInfo = ptr::null_mut();
+    ort_call!(CopyKernelInfo, info, &mut own);
+    let node = Attributes(own);
+    let source = match (node.string(PATH), node.string(FINGERPRINT)) {
+        (Ok(path), Ok(fingerprint)) => Source::File { path: cstring(&path), fingerprint },
+        _ => Source::Attribute(node),
     };
-    let k = Box::new(Kernel {
-        lock: Lock::new(),
-        session: UnsafeCell::new(Session { serialized, link: None, id: 0, bound: Vec::new() }),
-    });
+    let k = Box::new(Kernel { lock: Lock::new(), session: UnsafeCell::new(Session::new(source)) });
     unsafe { *kernel = Box::into_raw(k) as *mut c_void };
     ptr::null_mut()
 }
@@ -302,8 +225,7 @@ pub unsafe extern "C" fn RegisterCustomOps(options: *mut OrtSessionOptions, base
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::finish_model;
-    use alloc::string::String;
+    use crate::pb::{bytes_of, Pb, Reader, Value};
 
     fn value_info(name: &str, elem_type: i64, dims: &[i64]) -> Pb {
         let mut shape = Pb::new();
@@ -393,16 +315,37 @@ mod tests {
     }
 
     #[test]
-    fn the_carried_model_binds_its_inputs_to_a_runs_dims() {
-        let s = serialized(&model(false)).unwrap();
-        let names: Vec<_> = s.inputs.iter().map(|i| (i.name.as_slice(), i.element_type, i.rank)).collect();
-        assert_eq!(names, [(&b"x"[..], 1, 4), (&b"y"[..], 2, 1)]);
-        let graph = bytes_of(&s.model_without_inputs, 7).unwrap();
-        assert!(strings(graph, 11).is_empty(), "inputs come back only bound");
-        let bound = finish_model(&s, &[vec![1, 3, 320, 320], vec![4]]);
-        let graphs = strings(&bound, 7);
-        let inputs: Vec<_> = graphs.iter().flat_map(|g| strings(g, 11)).collect();
-        assert_eq!(inputs.len(), 2);
+    fn a_model_in_a_file_becomes_one_node_naming_it() {
+        let original = model(false);
+        let wrapped = wrap_file(&original, b"/models/a.onnx").unwrap();
+        let graph = bytes_of(&wrapped, 7).unwrap();
+        let attributes: Vec<_> = strings(strings(graph, 1)[0], 5)
+            .iter()
+            .map(|a| (bytes_of(a, 1).unwrap(), bytes_of(a, 4).unwrap()))
+            .collect();
+        let fingerprint = model::fingerprint(&original);
+        assert_eq!(attributes, [(&b"path"[..], &b"/models/a.onnx"[..]), (b"fingerprint", fingerprint.as_bytes())]);
+        assert_eq!(strings(graph, 11).len(), 2);
+        assert_eq!(strings(graph, 12).len(), 2);
+        let mut edited = original.clone();
+        *edited.last_mut().unwrap() ^= 1;
+        assert_ne!(model::fingerprint(&edited), fingerprint);
+    }
+
+    #[test]
+    fn a_model_binds_its_inputs_to_a_runs_dims() {
+        let original = model(false);
+        let parts = model::parts(&original).unwrap();
+        let inputs = parts.inputs().unwrap();
+        let names: Vec<_> = inputs.iter().map(|i| (i.name.as_slice(), i.element_type)).collect();
+        assert_eq!(names, [(&b"x"[..], 1), (&b"y"[..], 2)]);
+        let bound = parts.bound(&inputs, &[vec![1, 3, 320, 320], vec![4]]);
+        let whole = bound.to_vec();
+        assert_eq!(whole.len(), bound.len());
+        let graphs = strings(&whole, 7);
+        assert!(strings(graphs[0], 11).is_empty(), "inputs come back only bound");
+        assert_eq!(strings(graphs[0], 5), strings(bytes_of(&original, 7).unwrap(), 5));
+        assert_eq!(strings(graphs[1], 11).len(), 2);
     }
 
     #[test]

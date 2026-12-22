@@ -14,19 +14,21 @@
 //! One block is 128 MiB, the same as an arm64 Linux memory block with 4 KiB
 //! pages, so the driver runs in its big-block mode with one device block per
 //! Linux block and no partial blocks to reason about. The range is reserved
-//! up front and mapped as each block's host backing becomes ready; a
-//! plugged block is one the guest may touch, an unplugged one is released
-//! through the balloon's fresh-mapping release path and, with
-//! `VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE` offered, one the guest has promised
-//! not to touch.
+//! up front, and a block's host backing follows the block: plugged, it is
+//! handed to a worker that backs it behind the guest's first accesses
+//! (`MemState::plugs`), which back what they reach before it does; unplugged,
+//! its pages and the host's bookkeeping for them go
+//! (`GuestMemory::retire`), and with `VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE`
+//! offered it is one the guest has promised not to touch.
 //!
 //! The host decides the size (`MemState::set_requested_bytes`, then the
 //! transport's configuration-change interrupt); the guest only ever asks to
 //! plug or unplug within it. Who decides, and from what, is the memory
 //! policy's business, not this file's.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::mmio::{COMMON_FEATURES, VirtioMmio};
 use super::queue::Virtqueue;
@@ -74,8 +76,12 @@ pub struct MemState {
     preparation_cancelled: Mutex<bool>,
     preparation_changed: Condvar,
     plugged: AtomicU64,
-    /// One flag per block, set while the guest holds it.
-    blocks: Mutex<Vec<bool>>,
+    /// One flag per block, set while the guest holds it. Written only by the
+    /// device, which its transport's lock makes one thread at a time.
+    blocks: Vec<AtomicBool>,
+    /// Where newly plugged blocks are announced, by index, and `None` when
+    /// the machine stops; set when something is listening (`plugs`).
+    announce: OnceLock<Sender<Option<usize>>>,
     /// When the offer last went up, as the process's monotonic
     /// milliseconds, or `u64::MAX` for never; a shrink waits a while after
     /// it (`MemControl::held`). The first offer, at boot, is not a growth:
@@ -106,7 +112,10 @@ impl MemState {
             preparation_cancelled: Mutex::new(false),
             preparation_changed: Condvar::new(),
             plugged: AtomicU64::new(0),
-            blocks: Mutex::new(vec![false; (region / BLOCK_SIZE) as usize]),
+            blocks: (0..region / BLOCK_SIZE)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            announce: OnceLock::new(),
             grown_at: AtomicU64::new(u64::MAX),
             changed_at: AtomicU64::new(0),
             plugged_at: AtomicU64::new(0),
@@ -180,6 +189,27 @@ impl MemState {
         Ok(())
     }
 
+    /// Every block the guest plugs from here on, in the order it does, until
+    /// the machine stops. For one listener; taken before the guest runs, or
+    /// it misses the first.
+    pub(crate) fn plugs(&self) -> Plugs {
+        let (sender, receiver) = channel();
+        self.announce
+            .set(sender)
+            .expect("a range has one listener for its plugs");
+        Plugs(receiver)
+    }
+
+    /// Where a block is in guest memory.
+    pub(crate) fn block_addr(&self, index: usize) -> u64 {
+        self.addr + index as u64 * BLOCK_SIZE
+    }
+
+    /// Whether the guest holds a block now.
+    pub(crate) fn holds(&self, index: usize) -> bool {
+        self.blocks[index].load(Ordering::Acquire)
+    }
+
     pub fn plugged_bytes(&self) -> u64 {
         self.plugged.load(Ordering::Relaxed)
     }
@@ -200,6 +230,17 @@ impl MemState {
             return None;
         }
         Some(((gpa - self.addr) / BLOCK_SIZE) as usize)
+    }
+}
+
+/// The blocks a guest plugs, as it plugs them (`MemState::plugs`).
+pub(crate) struct Plugs(Receiver<Option<usize>>);
+
+impl Iterator for Plugs {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        self.0.recv().ok().flatten()
     }
 }
 
@@ -238,6 +279,9 @@ impl MemControl {
             .lock()
             .expect("memory preparation poisoned") = true;
         self.state.preparation_changed.notify_all();
+        if let Some(plugs) = self.state.announce.get() {
+            let _ = plugs.send(None);
+        }
     }
 
     pub(crate) fn wait_for_backing(&self) -> std::io::Result<()> {
@@ -484,16 +528,18 @@ impl Mem {
             tracing::debug!(kind, addr, count, "virtio-mem: request outside the range");
             return (RESP_ERROR, 0);
         };
-        let mut blocks = self
-            .state
-            .blocks
-            .lock()
-            .expect("virtio-mem blocks poisoned");
+        let blocks = &self.state.blocks;
         if kind != REQ_UNPLUG_ALL && (count == 0 || first + count > blocks.len()) {
             tracing::debug!(kind, addr, count, "virtio-mem: request past the range");
             return (RESP_ERROR, 0);
         }
         let span = first..first + count;
+        let held = |index: &usize| self.state.holds(*index);
+        let hold = |span: std::ops::Range<usize>, on: bool| {
+            for block in &blocks[span] {
+                block.store(on, Ordering::Release);
+            }
+        };
         match kind {
             REQ_PLUG => {
                 if (first + count) as u64 * BLOCK_SIZE
@@ -501,7 +547,7 @@ impl Mem {
                 {
                     return (RESP_NACK, 0);
                 }
-                if blocks[span.clone()].iter().any(|&b| b) {
+                if span.clone().any(|index| held(&index)) {
                     return (RESP_NACK, 0);
                 }
                 let plugged = self.state.plugged_bytes();
@@ -509,7 +555,14 @@ impl Mem {
                 if plugged + wanted > self.state.requested_bytes() {
                     return (RESP_NACK, 0);
                 }
-                blocks[span].fill(true);
+                hold(span.clone(), true);
+                if let Some(plugs) = self.state.announce.get() {
+                    // The listener going away only leaves the blocks to be
+                    // backed as they are touched.
+                    for index in span {
+                        let _ = plugs.send(Some(index));
+                    }
+                }
                 self.state.plugged.fetch_add(wanted, Ordering::Relaxed);
                 self.state
                     .plugged_at
@@ -517,27 +570,29 @@ impl Mem {
                 (RESP_ACK, 0)
             }
             REQ_UNPLUG => {
-                if blocks[span.clone()].iter().any(|&b| !b) {
+                if !span.clone().all(|index| held(&index)) {
                     return (RESP_NACK, 0);
                 }
-                blocks[span].fill(false);
+                // Before the memory goes: a worker still backing the block
+                // looks here, under the lock `retire` takes.
+                hold(span, false);
                 self.state
                     .plugged
                     .fetch_sub(count as u64 * BLOCK_SIZE, Ordering::Relaxed);
-                let _ = mem.release_thoroughly(addr, count as u64 * BLOCK_SIZE);
+                let _ = mem.retire(addr, count as u64 * BLOCK_SIZE);
                 (RESP_ACK, 0)
             }
             REQ_UNPLUG_ALL => {
-                blocks.fill(false);
+                hold(0..blocks.len(), false);
                 self.state.plugged.store(0, Ordering::Relaxed);
                 let ready = self.state.available.load(Ordering::Acquire);
                 if ready != 0 {
-                    let _ = mem.release_thoroughly(self.state.addr, ready);
+                    let _ = mem.retire(self.state.addr, ready);
                 }
                 (RESP_ACK, 0)
             }
             REQ_STATE => {
-                let held = blocks[span].iter().filter(|&&b| b).count();
+                let held = span.filter(held).count();
                 let state = if held == 0 {
                     STATE_UNPLUGGED
                 } else if held == count {
@@ -647,12 +702,9 @@ impl VirtioDevice for Mem {
     /// nothing plugged, and so must the range on the host. Its plugs start
     /// over too, so a growth has had no time to stall.
     fn reset(&mut self) {
-        let mut blocks = self
-            .state
-            .blocks
-            .lock()
-            .expect("virtio-mem blocks poisoned");
-        blocks.fill(false);
+        for block in &self.state.blocks {
+            block.store(false, Ordering::Release);
+        }
         self.state.plugged.store(0, Ordering::Relaxed);
         self.state
             .plugged_at
@@ -780,6 +832,51 @@ mod tests {
         assert_eq!(state.requested_bytes(), 3 * BLOCK_SIZE);
         assert_eq!(state.set_requested_bytes(u64::MAX), 4 * BLOCK_SIZE);
         assert_eq!(state.set_requested_bytes(0), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a signed test binary and Hypervisor.framework"]
+    fn a_blocks_backing_comes_with_its_plug_and_goes_with_its_unplug() {
+        let base = 1 << 30;
+        let range = 4 * BLOCK_SIZE;
+        let state = Arc::new(MemState::new(base, base, range, range));
+        let mut plugs = state.plugs();
+        let mut device = Mem::new(state.clone());
+        let mut memory = GuestMemory::new(Arc::new(lighter_hv::Vm::create().unwrap()));
+        memory.reserve_demand_region(base, range as usize).unwrap();
+        let mut ask = |kind: u16, block: usize| {
+            let mut request = [0u8; REQ_LEN];
+            request[..2].copy_from_slice(&kind.to_le_bytes());
+            request[8..16].copy_from_slice(&state.block_addr(block).to_le_bytes());
+            request[16..18].copy_from_slice(&1u16.to_le_bytes());
+            assert_eq!(device.handle(&request, &memory).0, RESP_ACK);
+        };
+        let back = |block: usize| {
+            memory
+                .prepare(state.block_addr(block), BLOCK_SIZE as usize, || {
+                    state.holds(block)
+                })
+                .unwrap() as u64
+        };
+        // Out of order, as the guest may; the blocks between cost nothing.
+        ask(REQ_PLUG, 2);
+        assert_eq!(plugs.next(), Some(2));
+        assert_eq!(back(2), BLOCK_SIZE);
+        assert_eq!(memory.release(base, 2 * BLOCK_SIZE).unwrap(), 0);
+        // Unplugged, nothing of it is left, and plugged again it is backed
+        // again.
+        ask(REQ_UNPLUG, 2);
+        assert_eq!(memory.release(base, range).unwrap(), 0);
+        ask(REQ_PLUG, 2);
+        assert_eq!(plugs.next(), Some(2));
+        assert_eq!(back(2), BLOCK_SIZE);
+        // Gone before the worker came to it: left alone.
+        ask(REQ_PLUG, 0);
+        ask(REQ_UNPLUG, 0);
+        assert_eq!(plugs.next(), Some(0));
+        assert_eq!(back(0), 0);
+        ask(REQ_UNPLUG_ALL, 0);
+        assert_eq!(memory.release(base, range).unwrap(), 0);
     }
 
     #[test]

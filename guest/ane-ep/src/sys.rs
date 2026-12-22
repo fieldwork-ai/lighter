@@ -12,6 +12,8 @@ const SYS_WRITE: u64 = 64;
 const SYS_CLOSE: u64 = 57;
 const SYS_MMAP: u64 = 222;
 const SYS_MUNMAP: u64 = 215;
+const SYS_MREMAP: u64 = 216;
+const SYS_LSEEK: u64 = 62;
 const SYS_OPENAT: u64 = 56;
 const SYS_EXIT_GROUP: u64 = 94;
 const SYS_SETSOCKOPT: u64 = 208;
@@ -70,6 +72,28 @@ pub fn mmap_anonymous(len: usize) -> *mut u8 {
 
 pub fn munmap(ptr: *mut u8, len: usize) {
     unsafe { syscall(SYS_MUNMAP, ptr as u64, len as u64, 0, 0, 0, 0) };
+}
+
+/// Grows or shrinks a mapping, moving it if it must; its pages move with it.
+pub fn mremap(ptr: *mut u8, old: usize, new: usize) -> *mut u8 {
+    // MREMAP_MAYMOVE
+    let r = unsafe { syscall(SYS_MREMAP, ptr as u64, old as u64, new as u64, 1, 0, 0) };
+    if r < 0 { core::ptr::null_mut() } else { r as *mut u8 }
+}
+
+/// A whole file. `path` ends in a NUL. Read, not mapped: a mapped file that
+/// is cut short by someone else kills the process that touches it.
+pub fn read_file(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let fd = open_read(path);
+    if fd < 0 { return None; }
+    // SEEK_END, then SEEK_SET
+    let len = unsafe { syscall(SYS_LSEEK, fd as u64, 0, 2, 0, 0, 0) };
+    let back = unsafe { syscall(SYS_LSEEK, fd as u64, 0, 0, 0, 0, 0) };
+    let file = (len >= 0 && back == 0)
+        .then(|| alloc::vec![0u8; len as usize])
+        .and_then(|mut file| read_exact(fd, &mut file).then_some(file));
+    close(fd);
+    file
 }
 
 pub fn exit_group(code: i32) -> ! {

@@ -1,19 +1,26 @@
 # Runs a small CNN on the Neural Engine through lighter's library and through
 # the CPU provider, and prints whether they agree. The gate reads the last line.
 # ANE_ROUTE=plugin loads the library as a plugin execution provider (ONNX
-# Runtime 1.23 on); ANE_ROUTE=op wraps the model into its custom op, which any
-# ONNX Runtime from 1.16 loads.
+# Runtime 1.23 on); ANE_ROUTE=op wraps the model's file into its custom op,
+# which any ONNX Runtime from 1.16 loads, and ANE_ROUTE=op-bytes the model
+# itself.
 import ctypes, os, sys, time, numpy as np, onnxruntime as ort
 lib = os.environ.get("LIGHTER_ANE_EP", "/usr/lib/lighter/liblighter_ane_ep.so")
 model = sys.argv[1]
 so = ort.SessionOptions(); so.log_severity_level = 3
-if os.environ.get("ANE_ROUTE", "plugin") == "op":
+route = os.environ.get("ANE_ROUTE", "plugin")
+if route.startswith("op"):
     dll = ctypes.CDLL(lib)
     dll.lighter_ane_wrap.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t)]
+    dll.lighter_ane_wrap_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t)]
     dll.lighter_ane_free.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
-    raw = open(model, "rb").read()
     out, n = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_size_t()
-    if dll.lighter_ane_wrap(raw, len(raw), ctypes.byref(out), ctypes.byref(n)) != 0:
+    if route == "op":
+        refused = dll.lighter_ane_wrap_file(os.path.abspath(model).encode(), ctypes.byref(out), ctypes.byref(n))
+    else:
+        raw = open(model, "rb").read()
+        refused = dll.lighter_ane_wrap(raw, len(raw), ctypes.byref(out), ctypes.byref(n))
+    if refused:
         print("RESULT the library would not wrap the model"); sys.exit(1)
     wrapped = ctypes.string_at(out, n.value); dll.lighter_ane_free(out, n.value)
     so.register_custom_ops_library(lib)

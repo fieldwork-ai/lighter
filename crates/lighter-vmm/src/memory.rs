@@ -92,6 +92,27 @@ impl Mmap {
         drop(reservation);
         Ok(mapping)
     }
+
+    /// Turns part of a mapping back into the reservation it was made from:
+    /// one entry in the host's map, however many pages it had been.
+    fn reserve_over(ptr: *mut u8, len: usize) -> Result<()> {
+        // SAFETY: the caller owns `[ptr, ptr + len)`, inside a mapping of its
+        // own, and nothing else is using it.
+        let result = unsafe {
+            libc::mmap(
+                ptr.cast(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if result == libc::MAP_FAILED {
+            return Err(MemoryError::Mmap(len, io::Error::last_os_error()));
+        }
+        Ok(())
+    }
 }
 
 // Owner-accounted objects are charged once even when both the host pmap and
@@ -163,16 +184,31 @@ struct Deferred {
 // Preparation batches do not change allocation ownership: every backing
 // object remains one host page. Striped locks bound metadata for large VMs.
 const DEMAND_CHUNK: usize = 256 << 10;
+/// Neighbouring chunks take different locks, so that whoever needs a run of
+/// them takes the locks in order: a run is held at most up to the next
+/// multiple of this many chunks (`release_ready`).
+const DEMAND_LOCKS: usize = 64;
 #[cfg(test)]
 std::thread_local! {
     static DEMAND_FAILURE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static RELEASE_SPANS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+/// Memory whose backing comes and goes a chunk at a time. A chunk is ready
+/// once it has host pages and a guest mapping, and changes only under its
+/// lock; one that is not ready is plain reserved address space, which costs
+/// the host nothing.
 #[derive(Debug)]
 struct Demand {
     ready: Vec<AtomicBool>,
     locks: Vec<Mutex<()>>,
-    complete: AtomicBool,
+}
+
+impl Demand {
+    fn lock(&self, index: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[index % DEMAND_LOCKS]
+            .lock()
+            .expect("demand backing poisoned")
+    }
 }
 
 impl Region {
@@ -376,21 +412,31 @@ impl GuestMemory {
             ready: (0..len.div_ceil(DEMAND_CHUNK))
                 .map(|_| AtomicBool::new(false))
                 .collect(),
-            locks: (0..64).map(|_| Mutex::new(())).collect(),
-            complete: AtomicBool::new(false),
+            locks: (0..DEMAND_LOCKS).map(|_| Mutex::new(())).collect(),
         });
         Ok(())
     }
 
+    #[inline]
     fn prepare_demand_chunk(&self, region: &Region, index: usize) -> Result<bool> {
         let demand = region.demand.as_ref().expect("demand region");
         if demand.ready[index].load(Ordering::Acquire) {
             return Ok(false);
         }
-        let _lock = demand.locks[index % demand.locks.len()]
-            .lock()
-            .expect("demand backing poisoned");
-        if demand.ready[index].load(Ordering::Acquire) {
+        self.prepare_unready_chunk(region, demand, index, || true)
+    }
+
+    /// Backs a chunk, unless another has or, asked under the chunk's lock,
+    /// it is no longer wanted.
+    fn prepare_unready_chunk(
+        &self,
+        region: &Region,
+        demand: &Demand,
+        index: usize,
+        wanted: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let _lock = demand.lock(index);
+        if demand.ready[index].load(Ordering::Acquire) || !wanted() {
             return Ok(false);
         }
         let offset = index * DEMAND_CHUNK;
@@ -430,43 +476,99 @@ impl GuestMemory {
         Ok(true)
     }
 
-    /// Finish demand regions without waiting for guest accesses. Publication
-    /// happens after the final preparation lock is released. Ready chunks are
-    /// never replaced, including chunks reclaimed while this worker runs.
-    pub(crate) fn prepare_remaining(&self, shutdown: &AtomicBool) -> Result<()> {
-        for region in &self.regions {
-            let Some(demand) = &region.demand else {
-                continue;
-            };
-            if demand.complete.load(Ordering::Acquire) {
-                continue;
+    /// Backs `[gpa, gpa + len)` ahead of the accesses that would, so that
+    /// they need not fault. Chunks already backed are left as they are, and
+    /// the rest is left alone once `wanted` says no. Returns the bytes this
+    /// call backed.
+    pub(crate) fn prepare(&self, gpa: u64, len: usize, wanted: impl Fn() -> bool) -> Result<usize> {
+        let region = self.region_for_release(gpa, len)?;
+        let Some(demand) = &region.demand else {
+            return Ok(0);
+        };
+        let offset = (gpa - region.gpa) as usize;
+        let mut backed = 0;
+        for index in offset / DEMAND_CHUNK..(offset + len).div_ceil(DEMAND_CHUNK) {
+            if !wanted() {
+                break;
             }
-            let started = std::time::Instant::now();
-            let mut worker_bytes = 0;
-            for index in 0..demand.ready.len() {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if self.prepare_demand_chunk(region, index)? {
-                    worker_bytes += DEMAND_CHUNK.min(region.len - index * DEMAND_CHUNK);
-                }
+            if self.prepare_unready_chunk(region, demand, index, &wanted)? {
+                backed += DEMAND_CHUNK.min(region.len - index * DEMAND_CHUNK);
             }
-            // A ready flag can be observed just before its preparer unlocks.
-            // Drain those critical sections before publishing the fast path.
-            for lock in &demand.locks {
-                drop(lock.lock().expect("demand backing poisoned"));
-            }
-            demand.complete.store(true, Ordering::Release);
-            tracing::info!(
-                gpa = region.gpa,
-                bytes = region.len,
-                worker_bytes,
-                access_bytes = region.len - worker_bytes,
-                elapsed_us = started.elapsed().as_micros() as u64,
-                "RAM preparation complete"
-            );
         }
-        Ok(())
+        Ok(backed)
+    }
+
+    /// Takes back memory the guest no longer has: the pages, and with them
+    /// the host's bookkeeping for each, which [`GuestMemory::release`] keeps
+    /// for memory the guest will use again. Backed again when next prepared
+    /// or touched. `gpa` and `len` are whole chunks.
+    pub(crate) fn retire(&self, gpa: u64, len: u64) -> Result<u64> {
+        let size = len as usize;
+        let region = self.region_for_release(gpa, size)?;
+        let Some(demand) = &region.demand else {
+            return self.release(gpa, len);
+        };
+        let offset = (gpa - region.gpa) as usize;
+        if !offset.is_multiple_of(DEMAND_CHUNK) || !size.is_multiple_of(DEMAND_CHUNK) {
+            return Err(MemoryError::OutOfBounds { gpa, len: size });
+        }
+        self.for_ready_runs(demand, offset, offset + size, |from, to| {
+            let start = region.gpa + from as u64;
+            if let Some(vm) = &self.vm {
+                // SAFETY: the guest gave the range up before this was called.
+                unsafe { vm.unmap(start, to - from)? };
+            }
+            if let Err(error) = Mmap::reserve_over(region.host_addr(start), to - from) {
+                // As in `release_backed`: a range half replaced cannot be
+                // handed back to anyone.
+                tracing::error!(%error, start, len = to - from, "cannot retire guest memory");
+                std::process::abort();
+            }
+            for ready in &demand.ready[from / DEMAND_CHUNK..to / DEMAND_CHUNK] {
+                ready.store(false, Ordering::Release);
+            }
+            Ok((to - from) as u64)
+        })
+    }
+
+    /// Calls `each` with every run of ready chunks in `[from, to)`, offsets
+    /// into the region, holding the run's locks, and adds up what it returns.
+    /// Untouched chunks have no backing, and are neither given any nor raced
+    /// for by a first access.
+    fn for_ready_runs(
+        &self,
+        demand: &Demand,
+        from: usize,
+        to: usize,
+        mut each: impl FnMut(usize, usize) -> Result<u64>,
+    ) -> Result<u64> {
+        const GROUP: usize = DEMAND_LOCKS * DEMAND_CHUNK;
+        let mut total = 0;
+        let mut at = from;
+        while at < to {
+            // Ascending within a group, so two of these never wait on each
+            // other, and a first access, which holds one, on neither.
+            let end = to.min((at / GROUP + 1) * GROUP);
+            let chunks = at / DEMAND_CHUNK..end.div_ceil(DEMAND_CHUNK);
+            let _locks: Vec<_> = chunks.clone().map(|index| demand.lock(index)).collect();
+            let mut run: Option<usize> = None;
+            for index in chunks {
+                let start = at.max(index * DEMAND_CHUNK);
+                match (demand.ready[index].load(Ordering::Acquire), run) {
+                    (true, None) => run = Some(start),
+                    (false, Some(first)) => {
+                        total += each(first, start)?;
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(first) = run {
+                total += each(first, end)?;
+            }
+            at = end;
+        }
+        Ok(total)
     }
 
     /// Only stage-2 translation faults in demand RAM are retried. Device MMIO,
@@ -555,12 +657,7 @@ impl GuestMemory {
     #[inline]
     fn region_for(&self, gpa: u64, len: usize) -> Result<&Region> {
         let region = self.region_for_release(gpa, len)?;
-        if region
-            .demand
-            .as_ref()
-            .is_some_and(|d| !d.complete.load(Ordering::Acquire))
-            && len != 0
-        {
+        if region.demand.is_some() && len != 0 {
             let first = (gpa - region.gpa) as usize / DEMAND_CHUNK;
             let last = ((gpa - region.gpa) as usize + len - 1) / DEMAND_CHUNK;
             for index in first..=last {
@@ -707,26 +804,10 @@ impl GuestMemory {
             return Ok(0);
         }
         if let Some(demand) = &region.demand {
-            if demand.complete.load(Ordering::Acquire) {
-                return self.release_backed(region, start, end);
-            }
-            let mut at = start;
-            let mut released = 0;
-            while at < end {
-                let index = (at - region.gpa) as usize / DEMAND_CHUNK;
-                let next = end.min(region.gpa + ((index + 1) * DEMAND_CHUNK) as u64);
-                let _lock = demand.locks[index % demand.locks.len()]
-                    .lock()
-                    .expect("demand backing poisoned");
-                // An untouched chunk already has no physical backing. Reporting
-                // it must not allocate it or race a first access into replacing
-                // newly published live pages.
-                if demand.ready[index].load(Ordering::Acquire) {
-                    released += self.release_backed(region, at, next)?;
-                }
-                at = next;
-            }
-            return Ok(released);
+            let offset = |gpa: u64| (gpa - region.gpa) as usize;
+            return self.for_ready_runs(demand, offset(start), offset(end), |from, to| {
+                self.release_backed(region, region.gpa + from as u64, region.gpa + to as u64)
+            });
         }
         self.release_backed(region, start, end)
     }
@@ -1071,19 +1152,13 @@ mod tests {
         mem.reserve_demand_region(second, DEMAND_CHUNK + host_page_size() as usize)
             .unwrap();
         mem.write_u64(base, 0xfeed).unwrap();
-        let shutdown = AtomicBool::new(true);
-        mem.prepare_remaining(&shutdown).unwrap();
-        assert!(
-            !mem.regions[0]
-                .demand
-                .as_ref()
-                .unwrap()
-                .complete
-                .load(Ordering::Acquire)
-        );
-        shutdown.store(false, Ordering::Release);
+        let short = DEMAND_CHUNK + host_page_size() as usize;
+        assert_eq!(mem.prepare(base, size, || false).unwrap(), 0);
         std::thread::scope(|scope| {
-            scope.spawn(|| mem.prepare_remaining(&shutdown).unwrap());
+            scope.spawn(|| {
+                mem.prepare(base, size, || true).unwrap();
+                assert_eq!(mem.prepare(second, short, || true).unwrap(), short);
+            });
             scope.spawn(|| {
                 // Disjoint live bytes must survive both preparation and release.
                 for _ in 0..100 {
@@ -1104,7 +1179,6 @@ mod tests {
         });
         for region in &mem.regions {
             let demand = region.demand.as_ref().unwrap();
-            assert!(demand.complete.load(Ordering::Acquire));
             assert!(demand.ready.iter().all(|r| r.load(Ordering::Acquire)));
         }
         for chunk in [0, 67, 127] {
@@ -1121,8 +1195,78 @@ mod tests {
         RELEASE_SPANS.with(|spans| assert_eq!(*spans.borrow(), vec![length]));
         assert_eq!(mem.read_u64(free).unwrap(), 0);
         mem.write_u64(free, 0x1234).unwrap();
-        mem.prepare_remaining(&shutdown).unwrap();
+        assert_eq!(mem.prepare(base, size, || true).unwrap(), 0);
         assert_eq!(mem.read_u64(free).unwrap(), 0x1234);
+    }
+
+    /// Reclaim needs no whole region ready: what is ready goes in one call a
+    /// run, and an untouched chunk ends the run and stays untouched.
+    #[test]
+    #[ignore = "requires a signed test binary and Hypervisor.framework"]
+    fn release_merges_the_ready_runs_around_an_untouched_chunk() {
+        let mut mem = GuestMemory::new(Arc::new(Vm::create().unwrap()));
+        let base = 0x4000_0000;
+        let chunk = DEMAND_CHUNK as u64;
+        mem.reserve_demand_region(base, 128 * DEMAND_CHUNK).unwrap();
+        mem.prepare(base, 8 * DEMAND_CHUNK, || true).unwrap();
+        mem.prepare(base + 9 * chunk, 4 * DEMAND_CHUNK, || true)
+            .unwrap();
+        RELEASE_SPANS.with(|spans| spans.borrow_mut().clear());
+        let page = host_page_size();
+        assert_eq!(
+            mem.release(base + page, 13 * chunk - page).unwrap(),
+            12 * chunk - page
+        );
+        RELEASE_SPANS.with(|spans| {
+            assert_eq!(
+                *spans.borrow(),
+                vec![8 * DEMAND_CHUNK - page as usize, 4 * DEMAND_CHUNK]
+            )
+        });
+        let demand = mem.regions[0].demand.as_ref().unwrap();
+        assert!(!demand.ready[8].load(Ordering::Acquire));
+        // Across the locks' own boundary, whole.
+        mem.prepare(base, 128 * DEMAND_CHUNK, || true).unwrap();
+        assert_eq!(
+            mem.release(base + 60 * chunk, 8 * chunk).unwrap(),
+            8 * chunk
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a signed test binary and Hypervisor.framework"]
+    fn retired_memory_is_unbacked_until_it_is_wanted_again() {
+        let mut mem = GuestMemory::new(Arc::new(Vm::create().unwrap()));
+        let base = 0x4000_0000;
+        let size = 128 * DEMAND_CHUNK;
+        let half = size as u64 / 2;
+        mem.reserve_demand_region(base, size).unwrap();
+        mem.prepare(base, size, || true).unwrap();
+        mem.write_u64(base, 0xfeed).unwrap();
+        mem.write_u64(base + half, 0xbeef).unwrap();
+        assert_eq!(mem.retire(base + half, half).unwrap(), half);
+        assert_eq!(mem.read_u64(base).unwrap(), 0xfeed);
+        // Nothing there to release or retire, and nothing brought back.
+        assert_eq!(mem.release(base + half, half).unwrap(), 0);
+        assert_eq!(mem.retire(base + half, half).unwrap(), 0);
+        assert!(mem.retire(base + 1, half).is_err());
+        assert_eq!(
+            mem.prepare(base + half, half as usize, || true).unwrap(),
+            half as usize
+        );
+        assert_eq!(mem.read_u64(base + half).unwrap(), 0);
+        // Retiring while a worker backs the same range leaves none of it
+        // behind once the range is no longer wanted.
+        let held = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                mem.prepare(base + half, half as usize, || held.load(Ordering::Acquire))
+                    .unwrap()
+            });
+            held.store(false, Ordering::Release);
+            mem.retire(base + half, half).unwrap();
+        });
+        assert_eq!(mem.release(base + half, half).unwrap(), 0);
     }
 
     #[test]
@@ -1370,17 +1514,9 @@ mod tests {
         };
         if mode == 3 {
             std::thread::scope(|scope| {
-                scope.spawn(|| mem.prepare_remaining(&AtomicBool::new(false)).unwrap());
+                scope.spawn(|| mem.prepare(data, SIZE, || true).unwrap());
                 touch(1);
             });
-            assert!(
-                mem.regions[1]
-                    .demand
-                    .as_ref()
-                    .unwrap()
-                    .complete
-                    .load(Ordering::Acquire)
-            );
         } else {
             touch(1);
         }

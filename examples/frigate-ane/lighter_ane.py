@@ -50,17 +50,17 @@ class LighterANEDetector(DetectionApi):
                 "no Neural Engine library: start the container with --device lighter.sh/ane=all"
             )
         lib = ctypes.CDLL(detector_config.library)
-        lib.lighter_ane_wrap.argtypes = [
+        lib.lighter_ane_wrap_file.argtypes = [
             ctypes.c_char_p,
-            ctypes.c_size_t,
             ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
             ctypes.POINTER(ctypes.c_size_t),
         ]
         lib.lighter_ane_free.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
-        with open(path, "rb") as f:
-            model = f.read()
+        # The node names the file, which the library reads when the model first
+        # runs: the model itself is never held here.
         out, size = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_size_t()
-        if lib.lighter_ane_wrap(model, len(model), ctypes.byref(out), ctypes.byref(size)):
+        name = os.path.abspath(path).encode()
+        if lib.lighter_ane_wrap_file(name, ctypes.byref(out), ctypes.byref(size)):
             raise RuntimeError(f"{path} is not an ONNX model lighter can run")
         wrapped = ctypes.string_at(out, size.value)
         lib.lighter_ane_free(out, size.value)

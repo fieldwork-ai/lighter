@@ -497,21 +497,7 @@ fn start(timeout: Duration) -> anyhow::Result<std::process::ExitCode> {
     let docker_available = findings.iter().any(|f| f.what == "docker client" && f.ok);
     let blocking: Vec<_> = findings
         .into_iter()
-        .filter(|f| {
-            !f.ok
-                && !matches!(
-                    f.what.as_str(),
-                    "docker client"
-                        | "docker context"
-                        | "machine"
-                        | "rosetta"
-                        | "lighter.sh/gpu"
-                        | "lighter.sh/ane"
-                        | "lighter.sh/metal"
-                        | "lighter.sh/video"
-                        | "local network"
-                )
-        })
+        .filter(doctor::Finding::blocks_start)
         .collect();
     if !blocking.is_empty() {
         eprint!("{}", doctor::report(&blocking));

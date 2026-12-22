@@ -972,6 +972,23 @@ impl Conn {
                     self.state = State::Copying;
                     return Some(Step::Wait);
                 }
+                // The Mac's end reset or closed for good in that same moment:
+                // a stream that ended before the join, as the look above
+                // finds others, and no refusal. Its queue is empty (a vsock
+                // with bytes to read is still established), so where bytes
+                // may already have moved there is only the end to pass on.
+                if failure.error.raw_os_error() == Some(libc::EOPNOTSUPP) && over(other) {
+                    if !failure.can_fallback {
+                        self.joined = failure.joined;
+                        return Some(Step::Close);
+                    }
+                    if let Some(joined) = failure.joined {
+                        joiner.release(joined);
+                    }
+                    CARRIED.count(&CARRIED.copied);
+                    self.state = State::Copying;
+                    return Some(Step::Wait);
+                }
                 CARRIED.refused(&refused_end(state), &failure.error);
                 // A peer can close between polling and map insertion. Those
                 // ordinary copying fallbacks must not produce a log per
@@ -1426,6 +1443,11 @@ fn poll_now<const N: usize>(fds: &[RawFd; N], events: libc::c_short) -> [libc::c
     // SAFETY: live descriptors in a pollfd array of the length given.
     unsafe { libc::poll(p.as_mut_ptr(), N as libc::nfds_t, 0) };
     p.map(|p| p.revents)
+}
+
+/// Whether a socket's peer has ended its stream.
+fn over(fd: RawFd) -> bool {
+    poll_now(&[fd], libc::POLLRDHUP)[0] & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Whether a socket would refuse a write, asked with a write of nothing: no

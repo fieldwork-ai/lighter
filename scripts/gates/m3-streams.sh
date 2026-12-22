@@ -9,6 +9,7 @@
 #   refused    — a closed port on the Mac is refused promptly, not hung
 #   halfclose  — a client that sends and half-closes still gets its reply
 #   host       — host.docker.internal reaches a server on the Mac
+#   ended      — a server on the Mac that sends and closes at once is seen to
 #   published  — a published port answers, and closes when the container stops
 #   many       — a thousand concurrent connections from one container
 #   dns, icmp  — what stays on the network device still works
@@ -171,6 +172,57 @@ else
 	fail "the host HTTP fixture did not start"
 	cat "$LIGHTER_HOME/http.log"
 fi
+
+# A server on the Mac that sends and closes at once: its end of stream lands
+# while the guest is joining the two sockets, and a join that began after the
+# close was told of nothing (#116: 0.5% of these never saw the end, with all
+# their bytes delivered, until the client gave up). And one that resets a few
+# milliseconds in, which a join finds gone: a stream that ended, not a refusal.
+python3 -u - >"$LIGHTER_HOME/slam.log" 2>&1 <<'PY' &
+import random, socket, struct, threading, time
+def serve(port, answer):
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port)); srv.listen(1024)
+    while True:
+        c, _ = srv.accept(); threading.Thread(target=answer, args=(c,), daemon=True).start()
+def slam(c):
+    c.sendall(b"x" * 20000); c.close()
+def reset(c):
+    time.sleep(random.random() * 0.004)
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)); c.close()
+threading.Thread(target=serve, args=(18091, slam), daemon=True).start()
+print("ready", flush=True)
+serve(18092, reset)
+PY
+SLAM_PID=$!
+sleep 1
+before="$(streams)"
+ended="$($D run --rm node:24-alpine node -e '
+const net = require("net");
+const run = (port, total, send) => new Promise(done => {
+  let left = total, live = 0, hung = 0, short = 0;
+  const next = () => {
+    while (live < 32 && left > 0) {
+      left--; live++;
+      let got = 0, over = false;
+      const s = net.connect(port, "'"$LAN_IP"'", () => { if (send) setTimeout(() => s.write("G\r\n"), Math.random() * 4); });
+      const end = h => { if (over) return; over = true; clearTimeout(t); s.destroy(); live--; if (h) hung++; else if (!send && got !== 20000) short++; live || left ? next() : done({ hung, short }); };
+      const t = setTimeout(() => end(true), 5000);
+      s.on("data", d => { got += d.length; }); s.on("end", () => end(false)); s.on("error", () => end(false)); s.on("close", () => end(false));
+    }
+  };
+  next();
+});
+(async () => { const a = await run(18091, 8000, false), b = await run(18092, 6000, true); console.log(`hung=${a.hung} short=${a.short} reset_hung=${b.hung}`); })();
+' 2>&1 | tail -1)"
+kill "$SLAM_PID" 2>/dev/null
+sleep 2
+after="$(streams)"
+refused_now=$(( $(refusals "$after" | grep . || echo 0) - $(refusals "$before" | grep . || echo 0) ))
+[ "$ended" = "hung=0 short=0 reset_hung=0" ] \
+	&& pass "8000 servers that send and close, 6000 that reset: every client saw the end" \
+	|| fail "servers that end at once: ${ended}"
+[ "$refused_now" -eq 0 ] && pass "none of them was a refused join" || fail "${refused_now} of them counted as refused joins ($(echo $after))"
 
 # published: answers while running, gone when stopped
 $D run -d --rm --name m3s-http -p 18098:80 alpine:3.21 sh -c 'while true; do printf "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok" | nc -l -p 80; done' >/dev/null 2>&1

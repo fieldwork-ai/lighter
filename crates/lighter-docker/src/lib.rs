@@ -23,6 +23,7 @@
 //! missed — and events *are* missed, because the stream drops and the daemon
 //! restarts. A reconciler recovers from that by construction.
 
+mod events;
 pub mod http;
 pub mod names;
 
@@ -398,42 +399,17 @@ impl PortWatcher {
         Ok(stop)
     }
 
+    /// Containers may already be running from a previous session, and only
+    /// what starts, stops or frees a container changes what is published:
+    /// reconciling on every `exec_start` would be correct and noisy.
     fn watch(watched: &Watched, stop: &http::Stop) {
-        // Filters to container events only. URL-encoded because it is a JSON
-        // document in a query parameter.
-        const EVENTS: &str = "/events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D";
-
-        loop {
-            // Reconcile before watching, not after: containers may already be
-            // running from a previous session, and a watcher that only reacted
-            // to events would never open their doors.
-            reconcile(watched);
-
-            // Reconciling INSIDE the callback is the whole point. Setting a
-            // flag and acting on it after the call returns looks equivalent and
-            // is not: a healthy event stream never returns, so the forwards
-            // would only ever be fixed up when Docker went away.
-            let result = http::stream_json(&watched.socket, EVENTS, Some(stop), |event| {
-                let status = event.get("status").and_then(|s| s.as_str()).unwrap_or("");
-                // Only lifecycle transitions can change what is published.
-                // Reconciling on every exec_start would be correct and noisy.
-                if matches!(status, "start" | "die" | "destroy" | "pause" | "unpause") {
-                    reconcile(watched);
-                }
-            });
-
-            if let Err(e) = result {
-                tracing::debug!(%e, "docker event stream ended");
-            }
-            if stop.asked() {
-                return;
-            }
-
-            // The stream ended: the daemon restarted, the socket went away, or
-            // the guest is not up yet. Sleeping before reconnecting keeps a
-            // daemon that is down from turning into a spin.
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
+        events::follow(
+            &watched.socket,
+            stop,
+            &["container"],
+            &["start", "die", "destroy", "pause", "unpause"],
+            || reconcile(watched),
+        );
     }
 
     /// Reconciles each time host-network containers' listeners change: a
