@@ -94,7 +94,7 @@ grep -q "INIT ane=port" "$LOG" && pass "init published the device" || fail "init
 # asks for 1.16's, so it must run on 1.16, on 1.22 (what Frigate ships) and on
 # the newest. ONNX Runtime before 1.19 was built against numpy 1.
 for run in "plugin onnxruntime==1.23.*" "plugin onnxruntime" \
-	"op onnxruntime==1.16.* numpy<2" "op onnxruntime==1.22.*" "op onnxruntime"; do
+	"op onnxruntime==1.16.* numpy<2" "op onnxruntime==1.22.*" "op onnxruntime" "op-bytes onnxruntime==1.22.*"; do
 	set -- $run
 	route=$1; ort=$2; numpy=${3:-numpy}
 	echo
@@ -126,6 +126,12 @@ for run in "plugin onnxruntime==1.23.*" "plugin onnxruntime" \
 	fi
 	docker rm "$container" >/dev/null 2>&1 || true
 done
+# Wrapping a model must leave nothing of it behind (#121): four times the
+# model stayed with the process, for good.
+container="$(docker create --device lighter.sh/ane=all "$IMAGE" python /fixtures/ane-memory.py)"
+docker cp "$ROOT/scripts/gates/fixtures" "$container:/fixtures" >/dev/null
+out="$(docker start -a "$container" 2>&1)" && pass "$(tail -1 <<<"$out")" || fail "wrapping a model: $(tail -3 <<<"$out")"
+docker rm "$container" >/dev/null 2>&1 || true
 grep -q "neural engine model loaded" "$LOG" && pass "the host loaded the model" || fail "the host never loaded a model"
 
 echo

@@ -10,13 +10,15 @@
 //!
 //! It links no libc: one file loads in any image, Alpine or Debian, because
 //! the only things it needs from the operating system are a socket, some
-//! memory and the environment, which are syscalls (`sys`). Memory is a
-//! linked-list heap over an anonymous mapping.
+//! memory and the environment, which are syscalls (`sys`). Memory is
+//! anonymous mappings: a linked-list heap in one for what is small, and one
+//! each for what is not (`Heap`).
 // `cargo test` builds it with std, on the Mac, for the parts that are pure.
 #![cfg_attr(not(test), no_std)]
 #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, clippy::missing_safety_doc)]
 
 extern crate alloc;
+mod model;
 mod pb;
 mod sys;
 mod ort_sys;
@@ -28,8 +30,9 @@ use core::ffi::{c_char, c_void, CStr};
 use core::fmt::Write as _;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use model::Input;
 use ort_sys::*;
-use pb::Pb;
+use pb::{Pb, Rope};
 
 // ---------------- runtime scaffolding ----------------
 
@@ -39,34 +42,71 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     sys::exit_group(134)
 }
 
+/// What is small comes from a linked list that keeps what it is given. A
+/// model, a frame and a tensor do not: each is a mapping of its own, so its
+/// pages go back to the system when it is dropped, and growing one moves its
+/// pages rather than copying them.
 struct Heap {
-    inner: linked_list_allocator::LockedHeap,
+    small: linked_list_allocator::LockedHeap,
     ready: AtomicBool,
 }
 
-/// 8 GiB of address space, committed by the kernel as it is touched.
-const HEAP_LEN: usize = 8 << 30;
+/// 1 GiB of address space, committed by the kernel as it is touched.
+const HEAP_LEN: usize = 1 << 30;
+/// The size from which an allocation is its own mapping.
+const LARGE: usize = 128 << 10;
 
 unsafe impl core::alloc::GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        if !self.ready.swap(true, Ordering::AcqRel) {
-            let base = sys::mmap_anonymous(HEAP_LEN);
-            if base.is_null() {
-                sys::exit_group(133);
-            }
-            unsafe { self.inner.lock().init(base, HEAP_LEN) };
+        if layout.size() >= LARGE {
+            return sys::mmap_anonymous(layout.size());
         }
-        unsafe { self.inner.alloc(layout) }
+        if !self.ready.load(Ordering::Acquire) {
+            let mut small = self.small.lock();
+            if !self.ready.load(Ordering::Relaxed) {
+                let base = sys::mmap_anonymous(HEAP_LEN);
+                if base.is_null() {
+                    sys::exit_group(133);
+                }
+                unsafe { small.init(base, HEAP_LEN) };
+                self.ready.store(true, Ordering::Release);
+            }
+        }
+        unsafe { self.small.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let p = unsafe { self.alloc(layout) };
+        // A new mapping reads as zeroes already.
+        if !p.is_null() && layout.size() < LARGE {
+            unsafe { p.write_bytes(0, layout.size()) };
+        }
+        p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        unsafe { self.inner.dealloc(ptr, layout) }
+        if layout.size() >= LARGE {
+            return sys::munmap(ptr, layout.size());
+        }
+        unsafe { self.small.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, size: usize) -> *mut u8 {
+        if layout.size() >= LARGE && size >= LARGE {
+            return sys::mremap(ptr, layout.size(), size);
+        }
+        let new = unsafe { self.alloc(core::alloc::Layout::from_size_align_unchecked(size, layout.align())) };
+        if !new.is_null() {
+            unsafe {
+                ptr::copy_nonoverlapping(ptr, new, layout.size().min(size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        new
     }
 }
 
 #[cfg(not(test))]
 #[global_allocator]
 static HEAP: Heap = Heap {
-    inner: linked_list_allocator::LockedHeap::empty(),
+    small: linked_list_allocator::LockedHeap::empty(),
     ready: AtomicBool::new(false),
 };
 
@@ -79,9 +119,19 @@ fn ep_api() -> &'static OrtEpApi {
     unsafe { &*EP_API.load(Ordering::Acquire) }
 }
 
-fn cstring(s: &str) -> Vec<u8> {
+/// What `format!` does. Its own body comes from a prebuilt crate with a
+/// landing pad in it, which wants an unwinder this library does not link:
+/// with one call to it, no container can load the library.
+fn text(args: core::fmt::Arguments) -> String {
+    let mut s = String::new();
+    let _ = core::fmt::Write::write_fmt(&mut s, args);
+    s
+}
+
+fn cstring(s: impl AsRef<[u8]>) -> Vec<u8> {
+    let s = s.as_ref();
     let mut v = Vec::with_capacity(s.len() + 1);
-    v.extend_from_slice(s.as_bytes());
+    v.extend_from_slice(s);
     v.push(0);
     v
 }
@@ -112,13 +162,18 @@ impl Lock {
     const fn new() -> Lock {
         Lock(AtomicBool::new(false))
     }
-    fn acquire(&self) {
+    fn acquire(&self) -> Held<'_> {
         while self.0.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
+        Held(self)
     }
-    fn release(&self) {
-        self.0.store(false, Ordering::Release);
+}
+
+struct Held<'a>(&'a Lock);
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::Release);
     }
 }
 
@@ -169,11 +224,26 @@ impl Link {
         Ok(Link { fd })
     }
 
-    fn call(&mut self, kind: u32, payload: &[u8]) -> Result<Vec<u8>, String> {
-        let mut hdr = [0u8; 12];
-        hdr[..4].copy_from_slice(&kind.to_le_bytes());
-        hdr[4..].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        if !sys::write_all(self.fd, &hdr) || !sys::write_all(self.fd, payload) {
+    /// Sends a frame of `len` bytes in `pieces` and reads the answer into
+    /// `reply`, whose memory is kept from one call to the next.
+    fn call<'r, 'p>(&mut self, kind: u32, len: usize, pieces: impl Iterator<Item = &'p [u8]>, reply: &'r mut Vec<u8>) -> Result<&'r [u8], String> {
+        let mut out = Vec::with_capacity(LARGE / 2);
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+        // Small pieces go together, large ones as they are.
+        let mut sent = true;
+        for piece in pieces {
+            if out.len() + piece.len() > out.capacity() {
+                sent = sent && sys::write_all(self.fd, &out);
+                out.clear();
+            }
+            if piece.len() > out.capacity() {
+                sent = sent && sys::write_all(self.fd, piece);
+            } else {
+                out.extend_from_slice(piece);
+            }
+        }
+        if !sent || !sys::write_all(self.fd, &out) {
             return Err(String::from("the neural engine service went away (write)"));
         }
         let mut h = [0u8; 12];
@@ -182,14 +252,21 @@ impl Link {
         }
         let k = u32::from_le_bytes(h[..4].try_into().unwrap());
         let n = u64::from_le_bytes(h[4..].try_into().unwrap()) as usize;
-        let mut body = vec![0u8; n];
-        if !sys::read_exact(self.fd, &mut body) {
+        if reply.len() < n {
+            reply.resize(n, 0);
+        }
+        let body = &mut reply[..n];
+        if !sys::read_exact(self.fd, body) {
             return Err(String::from("the neural engine service went away (body)"));
         }
         if k == KIND_ERR {
-            return Err(String::from_utf8_lossy(&body).into_owned());
+            return Err(String::from_utf8_lossy(body).into_owned());
         }
         Ok(body)
+    }
+
+    fn close(&mut self, session: u64) {
+        let _ = self.call(KIND_CLOSE, 8, core::iter::once(&session.to_le_bytes()[..]), &mut Vec::new());
     }
 }
 
@@ -221,14 +298,6 @@ unsafe fn value_infos(
     Ok(v)
 }
 
-/// An input of the fused graph: name and element type; its dims come from
-/// the first run.
-struct Input {
-    name: Vec<u8>,
-    element_type: u32,
-    rank: usize,
-}
-
 unsafe fn input_of(vi: *const OrtValueInfo) -> Result<Input, OrtStatusPtr> {
     let a = api();
     let mut name: *const c_char = ptr::null();
@@ -246,17 +315,13 @@ unsafe fn input_of(vi: *const OrtValueInfo) -> Result<Input, OrtStatusPtr> {
     if !st.is_null() {
         return Err(st);
     }
-    let (mut et, mut rank) = (0u32, 0usize);
+    let mut et = 0u32;
     if !tsi.is_null() {
-        unsafe {
-            (a.GetTensorElementType.unwrap())(tsi, &mut et);
-            (a.GetDimensionsCount.unwrap())(tsi, &mut rank);
-        }
+        unsafe { (a.GetTensorElementType.unwrap())(tsi, &mut et) };
     }
     Ok(Input {
         name: cstr(name).to_vec(),
         element_type: et,
-        rank,
     })
 }
 
@@ -434,12 +499,7 @@ unsafe fn attr_proto(attr: *const OrtOpAttr) -> Result<Pb, OrtStatusPtr> {
 
 /// The fused graph as a ModelProto without its inputs (field 11), which are
 /// added at the first run with that run's shapes, plus what those inputs are.
-struct Serialized {
-    model_without_inputs: Vec<u8>,
-    inputs: Vec<Input>,
-}
-
-unsafe fn serialize_graph(g: *const OrtGraph) -> Result<Serialized, OrtStatusPtr> {
+unsafe fn serialize_graph(g: *const OrtGraph) -> Result<Source, OrtStatusPtr> {
     let a = api();
     let mut model = Pb::new();
     let mut ir = 0i64;
@@ -550,46 +610,61 @@ unsafe fn serialize_graph(g: *const OrtGraph) -> Result<Serialized, OrtStatusPtr
     for vi in unsafe { value_infos(a.Graph_GetNumOutputs.unwrap(), a.Graph_GetOutputs.unwrap(), g) }? {
         graph.msg(12, unsafe { value_info_proto(vi) }?);
     }
-    // The graph is field 7 of the model, and its inputs (field 11 of the
-    // graph) are still to come: the model is finished at the first run, when
-    // the graph bytes are re-wrapped with the inputs appended.
-    Ok(Serialized {
-        model_without_inputs: {
-            let mut m = model;
-            m.msg(7, graph);
-            m.0
-        },
-        inputs,
-    })
+    // Exactly its own size: this is held for as long as the session is.
+    let head = model.0;
+    let mut whole = Rope::new();
+    whole.raw(&head);
+    whole.bytes(7, &graph.0);
+    Ok(Source::Fused { model: whole.to_vec(), inputs })
 }
 
-/// The finished model: the serialised graph with input value infos carrying
-/// the run's concrete dims. Protobuf lets a message's fields be split across
-/// several length-delimited occurrences, and a merge concatenates them, so
-/// a second field-7 entry holding only the inputs is a valid graph
-/// continuation.
-fn finish_model(s: &Serialized, dims: &[Vec<i64>]) -> Vec<u8> {
-    let mut graph_tail = Pb::new();
-    for (input, d) in s.inputs.iter().zip(dims) {
-        let mut vi = Pb::new();
-        vi.bytes(1, &input.name);
-        let mut shape = Pb::new();
-        for v in d {
-            let mut dim = Pb::new();
-            dim.int(1, *v);
-            shape.msg(1, dim);
+/// Where a session's model is, for the host to be sent it: at the first run,
+/// and again if the shapes change.
+enum Source {
+    /// Here: the graph ONNX Runtime fused, which is only shown while it
+    /// compiles, and its inputs.
+    Fused { model: Vec<u8>, inputs: Vec<Input> },
+    /// In the node's own attribute, which ONNX Runtime keeps.
+    Attribute(custom_op::Attributes),
+    /// In a file, by its path (ending in a NUL) and fingerprint.
+    File { path: Vec<u8>, fingerprint: Vec<u8> },
+}
+
+impl Source {
+    /// Calls `f` with the model bound to `dims`. Whatever had to be read for
+    /// it is gone when this returns.
+    fn bound<R>(&self, dims: &[Vec<i64>], f: impl FnOnce(&Rope) -> Result<R, String>) -> Result<R, String> {
+        let read;
+        let (bytes, inputs) = match self {
+            Source::Fused { model, inputs } => (model, Some(inputs)),
+            Source::Attribute(node) => {
+                read = node.string(custom_op::MODEL)?;
+                (&read, None)
+            }
+            Source::File { path, fingerprint } => {
+                let name = String::from_utf8_lossy(&path[..path.len() - 1]);
+                read = sys::read_file(path).ok_or_else(|| text(format_args!("cannot read {name}, the model this graph was made from")))?;
+                if model::fingerprint(&read).as_bytes() != &fingerprint[..] {
+                    return Err(text(format_args!("{name} has changed since this graph was made from it; wrap it again")));
+                }
+                (&read, None)
+            }
+        };
+        let not_a_model = || String::from("lighter.ane:Model does not stand for an ONNX model");
+        let parts = model::parts(bytes).map_err(|_| not_a_model())?;
+        let own;
+        let inputs = match inputs {
+            Some(inputs) => inputs,
+            None => {
+                own = parts.inputs().ok_or_else(not_a_model)?;
+                &own
+            }
+        };
+        if inputs.len() != dims.len() {
+            return Err(text(format_args!("the model has {} inputs and was given {}", inputs.len(), dims.len())));
         }
-        let mut tt = Pb::new();
-        tt.int(1, input.element_type as i64);
-        tt.msg(2, shape);
-        let mut ty = Pb::new();
-        ty.msg(1, tt);
-        vi.msg(2, ty);
-        graph_tail.msg(11, vi);
+        f(&parts.bound(inputs, dims))
     }
-    let mut out = Pb(s.model_without_inputs.clone());
-    out.msg(7, graph_tail);
-    out.0
 }
 
 // ---------------- the EP objects ----------------
@@ -609,11 +684,20 @@ struct Ep {
 }
 
 struct Session {
-    serialized: Serialized,
+    source: Source,
     link: Option<Link>,
     id: u64,
     /// The dims the model was bound with; a run with other dims reloads.
     bound: Vec<Vec<i64>>,
+    /// The last run's request and reply, whose memory the next one uses.
+    request: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+impl Session {
+    fn new(source: Source) -> Session {
+        Session { source, link: None, id: 0, bound: Vec::new(), request: Vec::new(), reply: Vec::new() }
+    }
 }
 
 #[repr(C)]
@@ -769,19 +853,14 @@ unsafe extern "C" fn ep_compile(
 ) -> OrtStatusPtr {
     for i in 0..count {
         let g = unsafe { *graphs.add(i) };
-        let serialized = match unsafe { serialize_graph(g) } {
+        let source = match unsafe { serialize_graph(g) } {
             Ok(s) => s,
             Err(st) => return st,
         };
         let mut ci = alloc::boxed::Box::new(ComputeInfo {
             base: unsafe { core::mem::zeroed() },
             lock: Lock::new(),
-            session: core::cell::UnsafeCell::new(Session {
-                serialized,
-                link: None,
-                id: 0,
-                bound: Vec::new(),
-            }),
+            session: core::cell::UnsafeCell::new(Session::new(source)),
         });
         ci.base.ort_version_supported = ORT_API_VERSION;
         ci.base.CreateState = Some(ci_create_state);
@@ -797,7 +876,7 @@ unsafe extern "C" fn ep_release_compute_infos(_this: *mut OrtEp, infos: *mut *mu
         let ci = unsafe { alloc::boxed::Box::from_raw(*infos.add(i) as *mut ComputeInfo) };
         let s = unsafe { &mut *ci.session.get() };
         if let Some(link) = s.link.as_mut() {
-            let _ = link.call(KIND_CLOSE, &s.id.to_le_bytes());
+            link.close(s.id);
         }
         drop(ci);
     }
@@ -826,15 +905,15 @@ fn bind(s: &mut Session, dims: &[Vec<i64>]) -> Result<(), String> {
     }
     let link = s.link.as_mut().unwrap();
     if s.id != 0 {
-        let _ = link.call(KIND_CLOSE, &s.id.to_le_bytes());
+        link.close(s.id);
         s.id = 0;
     }
-    let model = finish_model(&s.serialized, dims);
-    let reply = link.call(KIND_LOAD, &model)?;
-    if reply.len() < 8 {
-        return Err(String::from("short reply to load"));
-    }
-    s.id = u64::from_le_bytes(reply[..8].try_into().unwrap());
+    s.id = s.source.bound(dims, |model| {
+        let mut reply = Vec::new();
+        let id = link.call(KIND_LOAD, model.len(), model.pieces(), &mut reply)?;
+        let id = id.get(..8).ok_or_else(|| String::from("short reply to load"))?;
+        Ok(u64::from_le_bytes(id.try_into().unwrap()))
+    })?;
     s.bound = dims.to_vec();
     Ok(())
 }
@@ -851,7 +930,10 @@ unsafe fn compute(lock: &Lock, session: &core::cell::UnsafeCell<Session>, ctx: *
     let mut nin = 0usize;
     ort_call!(KernelContext_GetInputCount, ctx, &mut nin);
     let mut dims_all: Vec<Vec<i64>> = Vec::with_capacity(nin);
-    let mut body = Vec::new();
+    let _held = lock.acquire();
+    let s = unsafe { &mut *session.get() };
+    let body = &mut s.request;
+    body.clear();
     body.extend_from_slice(&(nin as u32).to_le_bytes());
     for i in 0..nin {
         let mut v: *const OrtValue = ptr::null();
@@ -886,20 +968,14 @@ unsafe fn compute(lock: &Lock, session: &core::cell::UnsafeCell<Session>, ctx: *
         body.extend_from_slice(unsafe { core::slice::from_raw_parts(data as *const u8, size) });
         dims_all.push(dims);
     }
-    lock.acquire();
-    let s = unsafe { &mut *session.get() };
-    let result = (|| -> Result<Vec<u8>, String> {
-        if s.id == 0 || s.bound != dims_all {
-            bind(s, &dims_all)?;
+    if s.id == 0 || s.bound != dims_all {
+        if let Err(e) = bind(s, &dims_all) {
+            return fail(&e);
         }
-        let mut req = Vec::with_capacity(8 + body.len());
-        req.extend_from_slice(&s.id.to_le_bytes());
-        req.extend_from_slice(&body);
-        s.link.as_mut().unwrap().call(KIND_RUN, &req)
-    })();
-    lock.release();
-    let reply = match result {
-        Ok(r) => r,
+    }
+    let request = [&s.id.to_le_bytes()[..], &s.request];
+    let reply = match s.link.as_mut().unwrap().call(KIND_RUN, 8 + s.request.len(), request.into_iter(), &mut s.reply) {
+        Ok(reply) => reply,
         Err(e) => return fail(&e),
     };
     let mut p = 0usize;

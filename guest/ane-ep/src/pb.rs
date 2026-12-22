@@ -1,4 +1,5 @@
 //! A protobuf writer, enough for an ONNX ModelProto.
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 pub struct Pb(pub Vec<u8>);
@@ -50,6 +51,60 @@ impl Pb {
             p.0.extend_from_slice(&v.to_le_bytes())
         }
         self.bytes(field, &p.0)
+    }
+}
+
+/// A message put together from pieces that stay where they are. A model is
+/// mostly weights, and each message a `Pb` nests is copied into the one
+/// around it: wrapping one four deep held it four times over. Here only the
+/// tags and lengths are written, and the bytes are read once, on their way
+/// out (`pieces`).
+pub struct Rope<'a> {
+    pieces: Vec<Cow<'a, [u8]>>,
+    len: usize,
+}
+
+impl<'a> Rope<'a> {
+    pub fn new() -> Rope<'a> {
+        Rope { pieces: Vec::new(), len: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// Whole fields, as they are.
+    pub fn raw(&mut self, b: &'a [u8]) {
+        self.push(Cow::Borrowed(b))
+    }
+    pub fn bytes(&mut self, field: u32, b: &'a [u8]) {
+        self.head(field, b.len());
+        self.push(Cow::Borrowed(b))
+    }
+    /// The fields of a message small enough to have been written out.
+    pub fn fields(&mut self, p: Pb) {
+        self.push(Cow::Owned(p.0))
+    }
+    pub fn msg(&mut self, field: u32, m: Rope<'a>) {
+        self.head(field, m.len);
+        self.len += m.len;
+        self.pieces.extend(m.pieces);
+    }
+    pub fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        self.pieces.iter().map(|p| &p[..])
+    }
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        self.pieces().for_each(|p| out.extend_from_slice(p));
+        out
+    }
+    fn head(&mut self, field: u32, len: usize) {
+        let mut p = Pb::new();
+        p.tag(field, 2);
+        p.varint(len as u64);
+        self.fields(p)
+    }
+    fn push(&mut self, piece: Cow<'a, [u8]>) {
+        self.len += piece.len();
+        self.pieces.push(piece)
     }
 }
 

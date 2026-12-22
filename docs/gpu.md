@@ -63,7 +63,7 @@ whisper.cpp is the second worked example (`examples/whisper-metal`): a Wyoming s
 
 A container's ONNX Runtime loads lighter's library, `/usr/lib/lighter/liblighter_ane_ep.so`, which sends the model to the host, where ONNX Runtime's CoreML provider runs it. The library links no libc, so the one file loads in any image, and ONNX Runtime can load it two ways:
 
-- **As a custom operator, from ONNX Runtime 1.16.** `lighter_ane_wrap` turns a model into one node, `lighter.ane:Model`, carrying the original, and `register_custom_ops_library` registers the op; the whole model runs on the host. This is the route for an image whose ONNX Runtime predates plugin providers (Frigate ships 1.22). The library asks for 1.16's C API on this route, and a test reads the source to hold every call inside that table.
+- **As a custom operator, from ONNX Runtime 1.16.** `lighter_ane_wrap_file` turns a model into one node, `lighter.ane:Model`, naming the original's file, and `register_custom_ops_library` registers the op; the whole model runs on the host. This is the route for an image whose ONNX Runtime predates plugin providers (Frigate ships 1.22). The library asks for 1.16's C API on this route, and a test reads the source to hold every call inside that table.
 - **As a plugin execution provider, from ONNX Runtime 1.23**, the first with plugin providers. It claims the graph's nodes and leaves any with subgraphs (`If`, `Loop`) to the container's CPU provider. It presents the Neural Engine as a CPU-type device, since naming a device of its own needs 1.25.
 
 Both reach the same host service and cost the same: YOLO11n at 320 px ran at 2.1 ms either way on ONNX Runtime 1.23 in a container on an M5, against 6.3 ms on the container's CPU.
@@ -94,12 +94,11 @@ LIB = "/usr/lib/lighter/liblighter_ane_ep.so"
 
 # Any ONNX Runtime from 1.16: the custom op.
 lib = ctypes.CDLL(LIB)
-lib.lighter_ane_wrap.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
+lib.lighter_ane_wrap_file.argtypes = [ctypes.c_char_p,
     ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t)]
 lib.lighter_ane_free.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
-model = open("model.onnx", "rb").read()
 out, n = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_size_t()
-assert lib.lighter_ane_wrap(model, len(model), ctypes.byref(out), ctypes.byref(n)) == 0  # -2: external weights
+assert lib.lighter_ane_wrap_file(b"/models/model.onnx", ctypes.byref(out), ctypes.byref(n)) == 0  # -2: external weights
 wrapped = ctypes.string_at(out, n.value); lib.lighter_ane_free(out, n.value)
 options = ort.SessionOptions(); options.register_custom_ops_library(LIB)
 session = ort.InferenceSession(wrapped, options, providers=["CPUExecutionProvider"])
@@ -111,7 +110,9 @@ options = ort.SessionOptions(); options.add_provider_for_devices(devices, {})
 session = ort.InferenceSession("model.onnx", options)
 ```
 
-The model crosses at the first run, when its input shapes are known: the Neural Engine takes only bound shapes, so the library binds the model's inputs to that run's dims (and rebinds if they change). On the custom-op route a model whose weights are kept in files beside it (ONNX external data) cannot cross, since the host cannot see those files, and `lighter_ane_wrap` refuses it with -2; the plugin provider sends the weights ONNX Runtime has already read, so it takes such a model. ResNet-50 on an M1: 1.76 ms an inference on the Neural Engine, against 30 ms on the CPU and 7.9 ms on the GPU through CoreML.
+The model crosses at the first run, when its input shapes are known: the Neural Engine takes only bound shapes, so the library binds the model's inputs to that run's dims (and rebinds if they change). On the custom-op route a model whose weights are kept in files beside it (ONNX external data) cannot cross, since the host cannot see those files, and wrapping refuses it with -2; the plugin provider sends the weights ONNX Runtime has already read, so it takes such a model. ResNet-50 on an M1: 1.76 ms an inference on the Neural Engine, against 30 ms on the CPU and 7.9 ms on the GPU through CoreML.
+
+**What a model costs the container.** By its file, nothing that lasts: the node holds the path and a fingerprint, and the library reads the file when the model first runs, sends it and lets it go. The file has to be there at that run, and at one with new shapes, and be the one that was wrapped; a run says so if it is not. `lighter_ane_wrap(model, length, &out, &out_length)` puts the model itself in the node, for one that is in no file, and ONNX Runtime then holds copies of it for as long as the session lives.
 
 **How it is built.** `host/ane/build.sh` builds ONNX Runtime with the CoreML provider as static archives into `host/out/ort`; `guest/ane-ep/build.sh` builds the provider. The host service is a loopback TCP port the container reaches through the streams (`lighter.ane=<port>` on the kernel command line, `LIGHTER_ANE` in the container); ONNX Runtime is loaded on the host at the first model, not at boot.
 

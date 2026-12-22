@@ -17,9 +17,14 @@ docker run --rm \
 	-w /src \
 	rust:1-slim-bookworm \
 	sh -c 'cargo build --release --quiet && cp /target/release/liblighter_ane_ep.so /src/../out/liblighter_ane_ep.so' 2>&1 | tail -5
-# The library must depend on nothing: the check that keeps it loadable everywhere.
-if docker run --rm -v "$OUT:/out:ro" rust:1-slim-bookworm sh -c 'readelf -d /out/liblighter_ane_ep.so | grep -q NEEDED'; then
-	echo "error: the plugin EP links a shared library; it must not" >&2
+# The library must load in any container: it may name no library, and of the
+# process that loads it ask only for what every libc has. Anything else is
+# found missing by the container, not by the linker.
+docker run --rm -v "$OUT:/out:ro" rust:1-slim-bookworm sh -c '
+	! readelf -d /out/liblighter_ane_ep.so | grep NEEDED &&
+	! nm -D --undefined-only /out/liblighter_ane_ep.so |
+		grep -vE " (memcpy|memmove|memset|memcmp|bcmp|strlen|getauxval)$"' || {
+	echo "error: the plugin EP needs what a container may not have (above)" >&2
 	exit 1
-fi
+}
 ls -la "$OUT/liblighter_ane_ep.so"
