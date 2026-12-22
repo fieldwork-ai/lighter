@@ -1,0 +1,190 @@
+vsock: a sockmap reads the end of a stream from its state
+
+Patch 0016 carries the end of a joined stream as a zero-length packet
+behind the peer's last data. It was queued as the peer's shutdown arrived,
+and only for a socket a sockmap already had. The agent joins a stream when
+its first byte arrives, having looked for an end just before, so a Mac
+server that writes and closes at once could shut down between the look and
+the join: no packet was queued, nothing else ends a joined pair whose
+container keeps its side open, and the container read every byte and then
+waited for good (42 of 8,000 connections; 0 of 8,000 copied instead).
+
+The end is now read from the socket's state: when the queue is empty and
+the peer has shut down sending, read_skb hands its reader the zero-length
+packet, once. Whichever comes first, the shutdown or the join, the reader's
+next data-ready finds it: the shutdown raises one, and so does the kick
+that ends a join (SO_RCVLOWAT), for which the end of a stream now counts as
+readable, as it does for TCP. Nothing is left in the queue of a socket that
+is read any other way.
+
+--- a/include/linux/virtio_vsock.h
++++ b/include/linux/virtio_vsock.h
+@@ -12,9 +12,8 @@
+ struct virtio_vsock_skb_cb {
+ 	bool reply;
+ 	bool tap_delivered;
+-	/* A zero-length packet queued behind the peer's last data when it
+-	 * shut down sending, so a reader through read_skb sees the end of
+-	 * the stream in order with the data.
++	/* The zero-length packet virtio_transport_read_skb hands its reader
++	 * behind the peer's last data, once the peer has shut down sending.
+ 	 */
+ 	bool eof;
+ 	u32 offset;
+@@ -172,6 +171,8 @@ struct virtio_vsock_sock {
+ 	u32 buf_used;
+ 	struct sk_buff_head rx_queue;
+ 	u32 msg_count;
++	/* read_skb has handed its reader the end of the stream */
++	bool eof_read;
+ };
+ 
+ struct virtio_vsock_pkt_info {
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -958,8 +958,10 @@ void vsock_data_ready(struct sock *sk)
+ {
+ 	struct vsock_sock *vsk = vsock_sk(sk);
+ 
++	/* The end of the stream is readable, as it is for TCP. */
+ 	if (vsock_stream_has_data(vsk) >= sk->sk_rcvlowat ||
+-	    sock_flag(sk, SOCK_DONE))
++	    sock_flag(sk, SOCK_DONE) ||
++	    (READ_ONCE(vsk->peer_shutdown) & SEND_SHUTDOWN))
+ 		sk->sk_data_ready(sk);
+ }
+ EXPORT_SYMBOL_GPL(vsock_data_ready);
+--- a/net/vmw_vsock/virtio_transport_common.c
++++ b/net/vmw_vsock/virtio_transport_common.c
+@@ -1635,44 +1635,6 @@ out:
+ 	return can_enqueue;
+ }
+ 
+-/* The peer has shut down sending. A socket read through read_skb (a
+- * sockmap) learns of data only from the queue, so the end of the stream
+- * is queued there too, as a zero-length packet behind everything the peer
+- * sent; a socket read any other way gets nothing, and learns of the
+- * shutdown as it always did.
+- */
+-static void virtio_transport_queue_eof(struct vsock_sock *vsk)
+-{
+-	struct virtio_vsock_sock *vvs = vsk->trans;
+-	struct sock *sk = sk_vsock(vsk);
+-	struct virtio_vsock_hdr *hdr;
+-	struct sk_buff *skb;
+-	bool wanted;
+-
+-	rcu_read_lock();
+-	wanted = sk_psock(sk) != NULL;
+-	rcu_read_unlock();
+-	if (!wanted)
+-		return;
+-
+-	skb = virtio_vsock_alloc_linear_skb(VIRTIO_VSOCK_SKB_HEADROOM, GFP_ATOMIC);
+-	if (!skb)
+-		return;
+-	hdr = virtio_vsock_hdr(skb);
+-	memset(hdr, 0, sizeof(*hdr));
+-	hdr->op = cpu_to_le16(VIRTIO_VSOCK_OP_RW);
+-	VIRTIO_VSOCK_SKB_CB(skb)->eof = true;
+-	if (!skb_set_owner_sk_safe(skb, sk)) {
+-		kfree_skb(skb);
+-		return;
+-	}
+-
+-	spin_lock_bh(&vvs->rx_lock);
+-	__skb_queue_tail(&vvs->rx_queue, skb);
+-	spin_unlock_bh(&vvs->rx_lock);
+-	sk->sk_data_ready(sk);
+-}
+-
+ static int
+ virtio_transport_recv_connected(struct sock *sk,
+ 				struct sk_buff *skb)
+@@ -1707,12 +1669,16 @@ virtio_transport_recv_connected(struct sock *sk,
+ 
+ 		if (le32_to_cpu(hdr->flags) & VIRTIO_VSOCK_SHUTDOWN_RCV)
+ 			peer_shutdown |= RCV_SHUTDOWN;
+-		if (le32_to_cpu(hdr->flags) & VIRTIO_VSOCK_SHUTDOWN_SEND) {
+-			if (!(peer_shutdown & SEND_SHUTDOWN))
+-				virtio_transport_queue_eof(vsk);
++		if (le32_to_cpu(hdr->flags) & VIRTIO_VSOCK_SHUTDOWN_SEND)
+ 			peer_shutdown |= SEND_SHUTDOWN;
+-		}
+-		WRITE_ONCE(vsk->peer_shutdown, peer_shutdown);
++		/* Pairs with virtio_transport_take_eof: a reader that sees
++		 * the shutdown sees every packet sent before it.
++		 */
++		smp_store_release(&vsk->peer_shutdown, peer_shutdown);
++		/* A sockmap reads through data-ready alone, and the end of
++		 * the stream is something to read.
++		 */
++		vsock_data_ready(sk);
+ 		if (peer_shutdown == SHUTDOWN_MASK) {
+ 			if (vsock_stream_has_data(vsk) <= 0 && !sock_flag(sk, SOCK_DONE)) {
+ 				(void)virtio_transport_reset(vsk, NULL);
+@@ -1730,10 +1696,9 @@ virtio_transport_recv_connected(struct sock *sk,
+ 		break;
+ 	}
+ 	case VIRTIO_VSOCK_OP_RST:
+-		/* An abort ends the stream too. */
+-		if (!(READ_ONCE(vsk->peer_shutdown) & SEND_SHUTDOWN))
+-			virtio_transport_queue_eof(vsk);
+ 		virtio_transport_do_close(vsk, true);
++		/* An abort ends the stream too. */
++		vsock_data_ready(sk);
+ 		break;
+ 	default:
+ 		err = -EINVAL;
+@@ -2018,6 +1983,40 @@ int virtio_transport_purge_skbs(void *vsk, struct sk_buff_head *queue)
+ }
+ EXPORT_SYMBOL_GPL(virtio_transport_purge_skbs);
+ 
++/* The end of the stream, for a reader through read_skb: a zero-length packet
++ * once the queue is empty and the peer has shut down sending, and only once.
++ *
++ * Asked of the socket's state, not queued when the shutdown arrives: a sockmap
++ * can take the socket after that, and an end announced only to whoever was
++ * reading at the time left the joined stream open for good.
++ *
++ * Called with rx_lock held and the queue empty.
++ */
++static struct sk_buff *virtio_transport_take_eof(struct vsock_sock *vsk)
++{
++	struct virtio_vsock_sock *vvs = vsk->trans;
++	struct virtio_vsock_hdr *hdr;
++	struct sk_buff *skb;
++
++	if (vvs->eof_read ||
++	    !(smp_load_acquire(&vsk->peer_shutdown) & SEND_SHUTDOWN))
++		return NULL;
++
++	skb = virtio_vsock_alloc_linear_skb(VIRTIO_VSOCK_SKB_HEADROOM, GFP_ATOMIC);
++	if (!skb)
++		return NULL;
++	hdr = virtio_vsock_hdr(skb);
++	memset(hdr, 0, sizeof(*hdr));
++	hdr->op = cpu_to_le16(VIRTIO_VSOCK_OP_RW);
++	VIRTIO_VSOCK_SKB_CB(skb)->eof = true;
++	if (!skb_set_owner_sk_safe(skb, sk_vsock(vsk))) {
++		kfree_skb(skb);
++		return NULL;
++	}
++	vvs->eof_read = true;
++	return skb;
++}
++
+ int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_actor)
+ {
+ 	struct virtio_vsock_sock *vvs = vsk->trans;
+@@ -2042,7 +2041,10 @@ int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_acto
+ 		 */
+ 		skb = __skb_recv_datagram(sk, &vvs->rx_queue, MSG_DONTWAIT, &off, &err);
+ 		if (!skb) {
++			skb = virtio_transport_take_eof(vsk);
+ 			spin_unlock_bh(&vvs->rx_lock);
++			if (skb)
++				err = recv_actor(sk, skb);
+ 			return copied ? copied : err;
+ 		}
+ 
