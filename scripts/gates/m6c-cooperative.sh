@@ -212,6 +212,12 @@ docker info >/dev/null 2>&1 && pass "the engine answers after the burst" || fail
 	&& pass "the range grew to ${PEAK_PLUGGED} MiB for it" \
 	|| fail "the range only grew to ${PEAK_PLUGGED:-0} MiB for a ${BURST_MIB} MiB burst"
 
+# DAMON is configured once, before the first block is plugged.
+idle_mib="$(guest 'cd /sys/kernel/mm/damon/admin/kdamonds/0/contexts/0/targets/0/regions/0 && echo $(( ($(cat end) - $(cat start)) >> 20 ))')"
+[ "$idle_mib" = "$CEILING_MIB" ] \
+	&& pass "the idle pass covers all $idle_mib MiB after growth" \
+	|| fail "the idle pass covers ${idle_mib:-?} MiB of $CEILING_MIB"
+
 # ------------------------------------------------------------------ kernel --
 echo
 echo "==> Kernel memory: 300k inodes and dentries in a tmpfs"
