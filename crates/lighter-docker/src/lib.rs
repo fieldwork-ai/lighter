@@ -414,10 +414,12 @@ impl PortWatcher {
             // is not: a healthy event stream never returns, so the forwards
             // would only ever be fixed up when Docker went away.
             let result = http::stream_json(&watched.socket, EVENTS, Some(stop), |event| {
-                let status = event.get("status").and_then(|s| s.as_str()).unwrap_or("");
                 // Only lifecycle transitions can change what is published.
                 // Reconciling on every exec_start would be correct and noisy.
-                if matches!(status, "start" | "die" | "destroy" | "pause" | "unpause") {
+                if matches!(
+                    action(&event),
+                    "start" | "die" | "destroy" | "pause" | "unpause"
+                ) {
                     reconcile(watched);
                 }
             });
@@ -486,6 +488,13 @@ impl PortWatcher {
             };
         }
     }
+}
+
+/// What an event says happened. Docker's API 1.52 (Engine 29) dropped the
+/// deprecated `status`, and an unversioned request gets the engine's newest
+/// API; `Action` has been there since 1.22.
+fn action(event: &serde_json::Value) -> &str {
+    event.get("Action").and_then(|a| a.as_str()).unwrap_or("")
 }
 
 /// Makes the host's forwards match what Docker currently publishes, and
@@ -624,6 +633,70 @@ mod tests {
             self.open.lock().unwrap().remove(&published);
             Ok(())
         }
+    }
+
+    /// A container started after the watcher is forwarded from its event
+    /// alone, as Engine 29 sends it, without `status`. The stream stays open
+    /// and there is no failed port, so nothing else would reconcile.
+    #[test]
+    fn a_start_event_without_status_opens_the_port() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path =
+            std::path::PathBuf::from(format!("/tmp/lighter-ports-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let mut started = false;
+            let mut events = Vec::new();
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+                let mut stream = reader.into_inner();
+                if request.starts_with("GET /events") {
+                    let event = "{\"Type\":\"container\",\"Action\":\"start\"}\n";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+                        event.len()
+                    )
+                    .unwrap();
+                    started = true;
+                    events.push(stream);
+                } else {
+                    let list = if started {
+                        r#"[{"Ports":[{"IP":"127.0.0.1","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]}]"#
+                    } else {
+                        "[]"
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{list}",
+                        list.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let mapper = Arc::new(Mapper::default());
+        let stop = PortWatcher::start(&path, mapper.clone(), PortHealth::new()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mapper.open.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.stop();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            *mapper.open.lock().unwrap(),
+            HashSet::from([tcp("127.0.0.1", 8080)])
+        );
     }
 
     /// A port refused on one family is open on neither, recorded with its

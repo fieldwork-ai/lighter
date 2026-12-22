@@ -167,13 +167,8 @@ pub fn watch(
             loop {
                 reconcile();
                 let result = http::stream_json(&socket, EVENTS, Some(&stop), |event| {
-                    let action = event
-                        .get("Action")
-                        .or_else(|| event.get("status"))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("");
                     if matches!(
-                        action,
+                        crate::action(&event),
                         "start" | "die" | "destroy" | "rename" | "connect" | "disconnect"
                     ) {
                         reconcile();
