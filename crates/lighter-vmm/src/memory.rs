@@ -524,8 +524,8 @@ impl GuestMemory {
                 tracing::error!(%error, start, len = to - from, "cannot retire guest memory");
                 std::process::abort();
             }
-            for index in from / DEMAND_CHUNK..to / DEMAND_CHUNK {
-                demand.ready[index].store(false, Ordering::Release);
+            for ready in &demand.ready[from / DEMAND_CHUNK..to / DEMAND_CHUNK] {
+                ready.store(false, Ordering::Release);
             }
             Ok((to - from) as u64)
         })
