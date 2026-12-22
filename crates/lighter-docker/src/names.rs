@@ -12,9 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use crate::http;
+use crate::{events, http};
 
 /// The domain every name is under.
 pub const DOMAIN: &str = "lighter.local";
@@ -153,9 +152,6 @@ pub fn watch(
     reachable: impl Fn(IpAddr) -> bool + Send + 'static,
     host: Vec<IpAddr>,
 ) -> std::io::Result<()> {
-    // Container and network events: a container joining or leaving a
-    // network changes its address without starting or stopping.
-    const EVENTS: &str = "/events?filters=%7B%22type%22%3A%5B%22container%22%2C%22network%22%5D%7D";
     let socket: PathBuf = socket.to_path_buf();
     std::thread::Builder::new()
         .name("docker-names".into())
@@ -164,24 +160,15 @@ pub fn watch(
                 Ok(list) => sink.set(records(&list, &reachable, &host)),
                 Err(e) => tracing::debug!(%e, "could not list containers for their names"),
             };
-            loop {
-                reconcile();
-                let result = http::stream_json(&socket, EVENTS, Some(&stop), |event| {
-                    if matches!(
-                        crate::action(&event),
-                        "start" | "die" | "destroy" | "rename" | "connect" | "disconnect"
-                    ) {
-                        reconcile();
-                    }
-                });
-                if let Err(e) = result {
-                    tracing::debug!(%e, "docker event stream for names ended");
-                }
-                if stop.asked() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
+            // Networks too: a container joining or leaving one changes its
+            // address without starting or stopping.
+            events::follow(
+                &socket,
+                &stop,
+                &["container", "network"],
+                &["start", "die", "destroy", "rename", "connect", "disconnect"],
+                reconcile,
+            );
         })?;
     Ok(())
 }
