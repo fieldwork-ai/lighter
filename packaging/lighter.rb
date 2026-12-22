@@ -12,7 +12,7 @@ class Lighter < Formula
   desc "Docker for macOS, on a virtual machine built for it"
   homepage "https://github.com/fieldwork-ai/lighter"
   url "https://github.com/fieldwork-ai/lighter/releases/download/v0.13.12/lighter-0.13.12-arm64.tar.gz"
-  sha256 "934ed1c3e8b4fc7f3ed43e1899300e4ea908ffc19513bdbd2ecb02e42a0db727"
+  sha256 "68ac8a05e68e7e8d248397e4294c84755b4a966506f2eb358f42aef24bea76d4"
   license any_of: ["MIT", "Apache-2.0"]
 
   # Apple Silicon only, and not by omission: there is no Intel path and there
