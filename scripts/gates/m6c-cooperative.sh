@@ -144,6 +144,16 @@ inotify="$(docker run --rm alpine:3.21 sh -c 'cat /proc/sys/fs/inotify/max_user_
 	&& pass "inotify allows 524288 watches and 1024 instances on the base, whatever the boot RAM" \
 	|| fail "inotify limits on the base: ${inotify:-unreadable}"
 
+# The idle pass looks over the range to its end, not over the base it booted
+# with: what is plugged later was never evicted (#117).
+reach="$(guest 'd=$(ls /sys/bus/virtio/drivers/virtio_mem | grep ^virtio)
+	end=$(cat /sys/kernel/mm/damon/admin/kdamonds/0/contexts/0/targets/0/regions/0/end)
+	last=$(sed -n "s/^ *[0-9a-f]*-\([0-9a-f]*\) : $d\$/\1/p" /proc/iomem)
+	echo $end $((0x$last + 1))')"
+[ -n "$reach" ] && [ "${reach% *}" = "${reach#* }" ] \
+	&& pass "the idle pass covers the whole range before any of it is plugged" \
+	|| fail "the idle pass ends short of the range (pass, range: ${reach:-unreadable})"
+
 # --------------------------------------------------------------- at a limit --
 # A container thrashing at its own memory limit stalls the guest's pressure
 # as a guest out of memory does, and growing the guest does nothing for it.
@@ -211,12 +221,6 @@ docker info >/dev/null 2>&1 && pass "the engine answers after the burst" || fail
 [ "${PEAK_PLUGGED:-0}" -ge $((BURST_MIB / 2)) ] \
 	&& pass "the range grew to ${PEAK_PLUGGED} MiB for it" \
 	|| fail "the range only grew to ${PEAK_PLUGGED:-0} MiB for a ${BURST_MIB} MiB burst"
-
-# DAMON is configured once, before the first block is plugged.
-idle_mib="$(guest 'cd /sys/kernel/mm/damon/admin/kdamonds/0/contexts/0/targets/0/regions/0 && echo $(( ($(cat end) - $(cat start)) >> 20 ))')"
-[ "$idle_mib" = "$CEILING_MIB" ] \
-	&& pass "the idle pass covers all $idle_mib MiB after growth" \
-	|| fail "the idle pass covers ${idle_mib:-?} MiB of $CEILING_MIB"
 
 # ------------------------------------------------------------------ kernel --
 echo
