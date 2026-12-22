@@ -1,5 +1,13 @@
 # Demand-backed RAM investigation
 
+> Since #119 (December 2026) the backing of the hotplug range follows its
+> blocks. The worker backs the base at boot and then each block as the guest
+> plugs it; unplugging a block takes its mappings away with its pages, so the
+> Mac's kernel holds map entries (one per 16 KiB page, about 24 MiB a GiB) for
+> what the guest has and not for its whole ceiling. Reclamation no longer waits
+> for a region to be complete: it takes each run of ready chunks in one call,
+> up to 16 MiB. What follows is the investigation as it was.
+
 Status: hybrid preparation is now the 0.5.1 candidate. Pure demand at `b303dc2`
 was evaluated but left first-use preparation in workloads and split reclamation
 into 256 KiB calls. The historical results below describe those prototypes,

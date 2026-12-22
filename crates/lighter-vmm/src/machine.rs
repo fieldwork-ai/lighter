@@ -467,6 +467,11 @@ impl Machine {
             }
             state
         });
+        // Listening before the guest runs, so that no plug is missed.
+        let plugs = mem_state
+            .as_ref()
+            .filter(|_| demand_ram && background_ram)
+            .map(|state| state.plugs());
         let mem_slot = mem_state.as_ref().map(|state| {
             let slot = virtio.len();
             virtio.push(Box::new(crate::virtio::mem::Mem::new(state.clone())));
@@ -973,14 +978,42 @@ impl Machine {
             let memory = memory.clone();
             let control = mem.clone();
             let ctx = ctx.clone();
+            let base = layout.ram;
             Some(
                 std::thread::Builder::new()
                     .name("memory-prepare".into())
                     .spawn(move || {
                         let prepare = || {
-                            let _phase = crate::boot_timing::Phase::new("memory_background");
+                            let phase = crate::boot_timing::Phase::new("memory_background");
                             if demand_ram {
-                                return memory.prepare_remaining(&ctx.shutdown);
+                                let running =
+                                    || !ctx.shutdown.load(std::sync::atomic::Ordering::Acquire);
+                                let started = std::time::Instant::now();
+                                let worker_bytes =
+                                    memory.prepare(base.base, base.size as usize, running)?;
+                                tracing::info!(
+                                    gpa = base.base,
+                                    bytes = base.size,
+                                    worker_bytes,
+                                    access_bytes = base.size - worker_bytes as u64,
+                                    elapsed_us = started.elapsed().as_micros() as u64,
+                                    "RAM preparation complete"
+                                );
+                                drop(phase);
+                                // The range has no backing until it is
+                                // plugged, and what a block costs the host
+                                // goes when it is unplugged.
+                                if let (Some(control), Some(plugs)) = (control, plugs) {
+                                    let range = control.state();
+                                    for block in plugs {
+                                        memory.prepare(
+                                            range.block_addr(block),
+                                            virtio::mem::BLOCK_SIZE as usize,
+                                            || running() && range.holds(block),
+                                        )?;
+                                    }
+                                }
+                                return Ok::<_, crate::memory::MemoryError>(());
                             }
                             let control = control.expect("deferred memory control");
                             let mut ready = 0;

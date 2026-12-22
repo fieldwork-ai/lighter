@@ -144,6 +144,23 @@ inotify="$(docker run --rm alpine:3.21 sh -c 'cat /proc/sys/fs/inotify/max_user_
 	&& pass "inotify allows 524288 watches and 1024 instances on the base, whatever the boot RAM" \
 	|| fail "inotify limits on the base: ${inotify:-unreadable}"
 
+# What the host keeps for the guest's memory follows what the guest holds: an
+# entry in its map for each 16 KiB page backed, kernel memory macOS cannot
+# page out, and once the whole ceiling's worth from boot (#119).
+# Read until it agrees with the footprint line, which is a moment behind.
+entries_follow() { # prints the entries and the MiB plugged; fails if they never agree
+	local entries plugged
+	for _ in $(seq 10); do
+		entries="$(vmmap -summary "$VMM_PID" 2>/dev/null | awk '/^TOTAL  / { print $NF }')"
+		plugged="$(field plugged_mib)"
+		[ "${entries:-99999999}" -le $(( (2048 + ${plugged:-0}) * 64 * 11 / 10 )) ] && { echo "$entries for the base and ${plugged} MiB plugged"; return; }
+		sleep 2
+	done
+	echo "${entries:-?} for the base and ${plugged:-?} MiB plugged"; return 1
+}
+follow="$(entries_follow)" \
+	&& pass "the Mac's map entries: ${follow}" \
+	|| fail "the Mac's map entries: ${follow}"
 # The idle pass looks over the range to its end, not over the base it booted
 # with: what is plugged later was never evicted (#117).
 reach="$(guest 'd=$(ls /sys/bus/virtio/drivers/virtio_mem | grep ^virtio)
@@ -290,6 +307,9 @@ done
 [ "$(field plugged_mib)" -lt "$PEAK_PLUGGED" ] \
 	&& pass "the range shrank ${PEAK_PLUGGED} → $(field plugged_mib) MiB" \
 	|| fail "the range stayed at $(field plugged_mib) MiB"
+follow="$(entries_follow)" \
+	&& pass "and the Mac's map entries with it: ${follow}" \
+	|| fail "the Mac's map entries stayed: ${follow}"
 # Which zones the plugged blocks are in: a block onlined as kernel memory can
 # hold the kernel's pages and stay; one onlined movable should not.
 zones="$(guest 'for b in /sys/devices/system/memory/memory*; do [ "$(cat $b/state)" = online ] && cat $b/valid_zones; done | sort | uniq -c | tr "\n" " "')"
