@@ -60,6 +60,14 @@ $D info >/dev/null 2>&1 || {
 	tail -20 "$LIGHTER_HOME/start.log" "$LIGHTER_HOME/machine.log" 2>/dev/null | sed 's/^/    /'
 	exit 1
 }
+# The checks' tools, installed once and before any of them: a failed download
+# inside a check reads as the check's own failure, and once did (0.13.13).
+tools() { printf 'FROM alpine:3.21\nRUN apk add -q python3 iptables bind-tools\n' | $D build -q -t m3s-tools - >"$LIGHTER_HOME/tools.log" 2>&1; }
+tools || { sleep 5; tools; } || {
+	fail "setup: could not install the checks' tools from Alpine's servers; nothing was tested"
+	tail -5 "$LIGHTER_HOME/tools.log" | sed 's/^/    /'
+	exit 1
+}
 grep -q "INIT streams=on" "$LIGHTER_HOME/machine.log" && pass "the guest installed its redirect" || fail "guest: $(grep -o 'INIT streams=.*' "$LIGHTER_HOME/machine.log" || echo 'no streams line')"
 if python3 - <<'PY'
 import os, socket, sys
@@ -237,7 +245,7 @@ if nc -z -w 1 127.0.0.1 18098 2>/dev/null; then fail "the published port is stil
 # that binds 0.0.0.0 (most of them) does not listen. The agent retries a
 # refused v6 publish on the guest's v4, Docker's v4 mapping, so the server
 # answers on localhost as it would under Docker Desktop.
-$D run -d --rm --name m3s-v4only -p 18093:80 alpine:3.21 sh -c 'apk add -q python3 >/dev/null 2>&1; python3 -c "import http.server as h, socketserver as s
+$D run -d --rm --name m3s-v4only -p 18093:80 m3s-tools sh -c 'python3 -c "import http.server as h, socketserver as s
 s.TCPServer.allow_reuse_address = True
 class Ok(h.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -300,8 +308,7 @@ $D rm -f m3s-sink >/dev/null 2>&1
 # segments repeated in place, and the check above passed dozens of times
 # between). A raw client behind the container's egress sends sixteen bytes,
 # then sixteen more from eight bytes back; the Mac must receive twenty-four.
-$D run -d --name m3s-overlap --cap-add NET_ADMIN alpine:3.21 sleep 300 >/dev/null 2>&1
-$D exec m3s-overlap apk add -q python3 iptables >/dev/null 2>&1
+$D run -d --name m3s-overlap --cap-add NET_ADMIN m3s-tools sleep 300 >/dev/null 2>&1
 $D cp scripts/gates/fixtures/overlap-client.py m3s-overlap:/overlap-client.py >/dev/null 2>&1
 got="$(python3 - "$LAN_IP" $D <<'PY'
 import socket, subprocess, sys, threading
@@ -340,7 +347,7 @@ while True:
 PY
 HOLD_PID=$!
 sleep 1
-count="$($D run --rm alpine:3.21 sh -c 'apk add -q python3 >/dev/null 2>&1; python3 -c "
+count="$($D run --rm m3s-tools sh -c 'python3 -c "
 import socket
 ok=0; held=[]
 for i in range(1000):
@@ -354,22 +361,22 @@ print(ok)"' 2>/dev/null | tail -1)"
 $D run --rm alpine:3.21 nslookup example.com >/dev/null 2>&1 && pass "DNS from a container" || fail "DNS failed"
 # a resolver of the container's own is a UDP flow like any other (port 53
 # was once exempt from the divert, and those datagrams were dropped)
-got="$($D run --rm alpine:3.21 sh -c 'apk add -q bind-tools >/dev/null 2>&1 && dig +time=5 +tries=1 +short @8.8.8.8 example.com A' 2>/dev/null | grep -c '^[0-9]')"
+got="$($D run --rm m3s-tools sh -c 'dig +time=5 +tries=1 +short @8.8.8.8 example.com A' 2>/dev/null | grep -c '^[0-9]')"
 [ "${got:-0}" -gt 0 ] && pass "UDP to an external resolver (dig @8.8.8.8)" || fail "external resolver over UDP: dig got nothing"
 # The same from a host-network container, whose UDP is the guest's own
 # output, which TPROXY does not see: it went out the card as packets and
 # was dropped there until 0.13 (NTP, QUIC, a resolver of its own).
-got="$($D run --rm --network host alpine:3.21 sh -c 'apk add -q bind-tools >/dev/null 2>&1 && dig +time=5 +tries=1 +short @8.8.8.8 example.com A' 2>/dev/null | grep -c '^[0-9]')"
+got="$($D run --rm --network host m3s-tools sh -c 'dig +time=5 +tries=1 +short @8.8.8.8 example.com A' 2>/dev/null | grep -c '^[0-9]')"
 [ "${got:-0}" -gt 0 ] && pass "UDP to an external resolver from a host-network container" || fail "a host-network container's UDP to 8.8.8.8 got nothing"
 # Every record type is the Mac's resolver's, which is what knows `.local`,
 # /etc/resolver and a VPN's scoped resolvers: the services this Mac
 # advertises, browsed by DNS-SD's PTR from a container. Sent raw to the
 # network's nameserver, as non-address types were, it found none.
-got="$($D run --rm alpine:3.21 sh -c 'apk add -q bind-tools >/dev/null 2>&1 && dig +time=5 +tries=1 +short PTR _services._dns-sd._udp.local' 2>/dev/null | grep -c '\._tcp\.local\.\|\._udp\.local\.')"
+got="$($D run --rm m3s-tools sh -c 'dig +time=5 +tries=1 +short PTR _services._dns-sd._udp.local' 2>/dev/null | grep -c '\._tcp\.local\.\|\._udp\.local\.')"
 [ "${got:-0}" -gt 0 ] && pass "DNS-SD from a container: the Mac's .local services ($got kinds)" || fail "a container's PTR _services._dns-sd._udp.local found nothing"
 # And exactly: a name that does not exist is NXDOMAIN, one that does but
 # lacks the type is NOERROR, as the nameserver the Mac would ask says.
-got="$($D run --rm alpine:3.21 sh -c 'apk add -q bind-tools >/dev/null 2>&1; for q in "lighter-nosuchname-zz9.google.com TXT" "google.com SRV"; do dig +time=5 +tries=1 $q | grep -o "status: [A-Z]*" | cut -d" " -f2; done' 2>/dev/null | tr '\n' ' ')"
+got="$($D run --rm m3s-tools sh -c 'for q in "lighter-nosuchname-zz9.google.com TXT" "google.com SRV"; do dig +time=5 +tries=1 $q | grep -o "status: [A-Z]*" | cut -d" " -f2; done' 2>/dev/null | tr '\n' ' ')"
 [ "$got" = "NXDOMAIN NOERROR " ] && pass "a missing name is NXDOMAIN, a missing type NOERROR" || fail "DNS status for a missing name and type: '${got}' (wanted NXDOMAIN NOERROR)"
 $D run --rm alpine:3.21 ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && pass "ICMP from a container" || fail "ping failed"
 # traceroute: the guest and the gateway are hops, and so is the first router
@@ -412,7 +419,7 @@ then
 	code="$($D run --rm curlimages/curl:8.11.1 -6 -s -o /dev/null -w '%{http_code}' --max-time 15 https://example.com 2>/dev/null)"
 	[ "$code" = 200 ] && pass "IPv6 destination over the stream" || fail "IPv6: http_code=${code:-none}"
 	[ "${aaaa:-0}" -gt 0 ] && pass "AAAA answered on a Mac with a v6 route" || fail "IPv6: no AAAA for example.com"
-	got="$($D run --rm alpine:3.21 sh -c 'apk add -q bind-tools >/dev/null 2>&1 && dig -6 +time=5 +tries=1 +short @2001:4860:4860::8888 example.com A' 2>/dev/null | grep -c '^[0-9]')"
+	got="$($D run --rm m3s-tools sh -c 'dig -6 +time=5 +tries=1 +short @2001:4860:4860::8888 example.com A' 2>/dev/null | grep -c '^[0-9]')"
 	[ "${got:-0}" -gt 0 ] && pass "UDP over IPv6 (dig to a v6 resolver)" || fail "IPv6 UDP: dig over v6 got nothing"
 	$D run --rm alpine:3.21 ping -6 -c 1 -W 3 2606:4700:4700::1111 >/dev/null 2>&1 && pass "ICMPv6 from a container" || fail "ping6 failed"
 else
