@@ -5228,7 +5228,7 @@ impl Server {
             entry_valid_nsec: entry_valid.subsec_nanos(),
             attr_valid_nsec: attr_valid.subsec_nanos(),
             attr: Attr {
-                ino: inode.ino(),
+                ino: inode.guest_ino(),
                 size,
                 blocks: size.div_ceil(512),
                 atime: meta.atime.0,
@@ -5604,7 +5604,7 @@ impl Server {
                 [b".".as_slice(), b"..".as_slice()]
                     .into_iter()
                     .map(|name| sys::DirEntry {
-                        ino: parent.ino(),
+                        ino: parent.guest_ino(),
                         kind: 4,
                         name: name.to_vec(),
                         next_offset: 0,
@@ -5654,11 +5654,11 @@ impl Server {
                         // A name the host already has, promised to a new
                         // inode (a clone or rename over it): the promise wins.
                         Some(entry) => {
-                            entry.ino = inode.ino();
+                            entry.ino = inode.guest_ino();
                             entry.kind = kind;
                         }
                         None => listed.push(sys::DirEntry {
-                            ino: inode.ino(),
+                            ino: inode.guest_ino(),
                             kind,
                             name,
                             next_offset: 0,

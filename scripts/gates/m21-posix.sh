@@ -17,7 +17,8 @@
 #      deliberate model, as on Docker Desktop: a Mac file belongs to whoever
 #      asks, so a check meant to refuse another user passes, and the test's
 #      later steps follow from that. A subtest that starts passing is named,
-#      to be taken off the list
+#      to be taken off the list. A new file's temporary inode number becoming
+#      the Mac's is accepted wherever it falls (compare.py)
 #
 # The suites run as root in the container, which is what they are written
 # for. About fifteen minutes, most of it pjdfstest.
@@ -130,6 +131,7 @@ case $? in
 	0) pass "$(head -1 "$SCRATCH/pjd-compare.txt")" ;;
 	*) fail "$(head -1 "$SCRATCH/pjd-compare.txt")"; sed -n '2,40p' "$SCRATCH/pjd-compare.txt" | sed 's/^/       /' ;;
 esac
+grep "^settled" "$SCRATCH/pjd-compare.txt" | while read -r line; do note "$line"; done
 grep -q "^fixed" "$SCRATCH/pjd-compare.txt" && grep "^fixed" "$SCRATCH/pjd-compare.txt" | head -20 | while read -r line; do note "$line"; done
 
 if [ "$FAILED" = 0 ]; then

@@ -75,10 +75,15 @@ pub enum Located {
     At(Reference, std::ffi::CString),
 }
 
-/// The bit that marks an inode number as provisional: handed out for a
-/// pending create, reported to the guest until the real number exists. High
-/// enough that no filesystem's real numbers reach it.
+/// The bit that marks an inode number as provisional: held by a pending
+/// create until the real number exists. High enough that no filesystem's real
+/// numbers reach it. The guest is told [`Inode::guest_ino`] instead.
 pub const PROVISIONAL_INO: u64 = 1 << 62;
+
+/// The bit the guest sees in its place. Above the numbers a Mac's volume
+/// reaches, and below 2^53, past which a program that holds a number as a
+/// double (Node's `fs.stat`) takes neighbouring files for one.
+const TEMPORARY_INO: u64 = 1 << 52;
 
 /// Whether the guest has this file open, as its notices say (guest patch
 /// 0057), and the descriptor held for it while it does.
@@ -809,6 +814,17 @@ impl Inode {
             attr_override: Mutex::new(AttrOverride::default()),
             attr_batch: Mutex::new(None),
             last_write_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// The inode number the guest is told: the host's, or until there is one
+    /// a temporary number.
+    pub fn guest_ino(&self) -> u64 {
+        let ino = self.ino();
+        if ino & PROVISIONAL_INO == 0 {
+            ino
+        } else {
+            TEMPORARY_INO | (ino & !PROVISIONAL_INO)
         }
     }
 
@@ -3749,5 +3765,23 @@ mod tests {
             budget <= (table / 5).max(1024),
             "budget {budget} takes more than a fifth of the Mac's table of {table}"
         );
+    }
+
+    #[test]
+    fn a_new_file_shows_a_number_a_double_can_hold_until_the_host_has_one() {
+        let scratch = Scratch::new("temporary");
+        let registry = scratch.registry();
+        let meta = PendingMeta {
+            mode: libc::S_IFREG as u32 | 0o644,
+            born: (0, 0),
+            atime: (0, 0),
+            mtime: (0, 0),
+        };
+        let (_, a) = registry.insert_pending(1, meta, PendingKind::File);
+        let (id, b) = registry.insert_pending(1, meta, PendingKind::File);
+        assert_ne!(a.guest_ino() as f64, b.guest_ino() as f64);
+        assert_eq!(b.guest_ino() as f64 as u64, b.guest_ino());
+        registry.bind_pending_parked(id, &b, 1, 4242, (1, 0));
+        assert_eq!(b.guest_ino(), 4242);
     }
 }
