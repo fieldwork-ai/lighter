@@ -9,11 +9,23 @@ proves one second of stale data before a reset or overflow is injected.
 The expiry case withholds notifications and checks ordinary names and changed
 file attributes; existing mmaps and same-size/same-mtime data still require an
 invalidation. Reset cases force long leases so expiry cannot mask a lost reset.
+
+The `nested` case asks whether bind mounts nested in a share survive in running
+containers (issue #125), and reads the answer from their /proc/self/mountinfo:
+after an ordinary notification, after an injected reset, and through a burst of
+file changes on the Mac such as a checkout makes. Every mount source lives
+under one top directory of the share, as a user's directories do under /Users,
+so a single lookup from the share root can reach all of them.
+The guest memory policy is off: when the host is short of memory it evicts the
+guest's caches, which looks like an invalidation nobody sent.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
+import re
 import select
+import signal
 import subprocess
 import tempfile
 import time
@@ -45,6 +57,8 @@ def check(new):
     assert (p/'gone').exists() != new, 'deleted dentry'
     assert (p/'renamed').exists() != new, 'rename source'
     assert (p/'renamed-new').exists() == new, 'rename destination'
+    if not expiry or not new:
+        assert (p/'replaced').read_bytes() == (b'second' if new else b'first'), 'replaced file'
     assert sorted(os.listdir(p/'dir')) == (['new'] if new else []), 'directory listing'
     assert (p/'content').stat().st_mtime_ns == old_mtime, 'same-mtime fixture'
     if not new:
@@ -110,13 +124,146 @@ def wait_for(predicate, limit=60):
         time.sleep(.02)
 
 
+# The nested case. `used` walks its mounts, `idle` never does, and `control`
+# has its mount point on the container's own filesystem.
+NESTED = ['/w/x/repo', '/w/x/repo/var']
+MOUNTS = {'used': ['/w'] + NESTED, 'idle': ['/w'] + NESTED, 'control': ['/repo']}
+RESET_LOG = 'filesystem event detail lost'
+
+
+def nested_fixtures(share):
+    for name in ('used', 'idle'):
+        tree = share/'home'/name
+        (tree/'sess/x/repo').mkdir(parents=True)
+        (tree/'repo/var').mkdir(parents=True)
+        (tree/'var').mkdir()
+        (tree/'repo/hello.txt').write_text('hello')
+    (share/'home/control/repo').mkdir(parents=True)
+    (share/'home/control/repo/hello.txt').write_text('hello')
+    (share/'home/unrelated').mkdir()
+
+
+def nested_probe(docker, share, host, boot_log):
+    def inside(name, script, check=True):
+        return subprocess.run(docker + ['exec', name, 'sh', '-c', script], check=check,
+                              timeout=30, capture_output=True, text=True).stdout
+
+    def start(name, *volumes):
+        options = [part for volume in volumes for part in ('-v', volume)]
+        run(*docker, 'run', '-d', '--name', name, *options, 'python:3.13-alpine',
+            'sleep', '600', stdout=subprocess.DEVNULL)
+
+    def missing(name):
+        """The expected mount points that the container no longer has."""
+        table = inside(name, 'cat /proc/self/mountinfo')
+        present = {entry.split()[4] for entry in table.splitlines()}
+        return [point for point in MOUNTS[name] if point not in present]
+
+    def state(label):
+        lost = {name: missing(name) for name in MOUNTS}
+        summary = ', '.join(f'{name} lost {" ".join(points)}' if points else f'{name} intact'
+                            for name, points in lost.items())
+        print(f'nested: {label}: {summary}', flush=True)
+        return lost
+
+    def resets():
+        return boot_log.read_text(errors='replace').count(RESET_LOG)
+
+    def walk():
+        # Exit status ignored: whether the mounts are still there is read
+        # from mountinfo.
+        inside('used', 'ls /w/x/repo /w/x/repo/var', check=False)
+
+    def walk_for(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            walk()
+            time.sleep(.2)
+
+    for name in ('used', 'idle'):
+        tree = f'/mnt/probe/home/{name}'
+        start(name, f'{tree}/sess:/w', f'{tree}/repo:/w/x/repo:ro', f'{tree}/var:/w/x/repo/var')
+    start('control', '/mnt/probe/home/control/repo:/repo:ro')
+    # Mounts the share root, to look names up from there. Its own probes stay
+    # outside `home` until the last step.
+    start('observer', '/mnt/probe:/share')
+    print('nested: guest ' + inside('observer', 'uname -rv').strip(), flush=True)
+    for name in MOUNTS:
+        assert not missing(name), f'inconclusive: {name} started without {missing(name)}'
+
+    walk_for(5)
+    quiet = state('5s without a reset')
+
+    # An ordinary notification: another process on the Mac touches and tags the
+    # directories the mounts sit in. The guest has cached that `arrived` does
+    # not exist, so seeing it proves the notifications were delivered.
+    inside('used', 'test ! -e /w/x/arrived')
+    sess = share/'home/used/sess'
+    for path in (sess/'x', sess/'x/repo'):
+        os.utime(path)
+        run('xattr', '-w', 'sh.lighter.probe', '1', str(path))
+    (sess/'x/arrived').write_text('')
+    wait_for(lambda: inside('used', 'test -e /w/x/arrived && echo yes || true').strip() == 'yes', 15)
+    walk_for(2)
+    notified = state('after an ordinary notification and a lookup')
+
+    # `missing` is written by the VMM, which FSEvents does not report, over a
+    # cached negative entry: seeing it proves the guest handled the reset.
+    inside('observer', 'test ! -e /share/missing')
+    host('mutate')
+    inside('observer', 'test ! -e /share/missing')
+    assert not resets(), 'inconclusive: the host lost filesystem events by itself'
+    host('reset')
+    wait_for(lambda: inside('observer', 'test -e /share/missing && echo yes || true').strip() == 'yes', 15)
+    time.sleep(2)
+    unvisited = state('after a reset, before any lookup of the mounts')
+    walk()
+    visited = state('after `used` looked its own paths up')
+    inside('observer', 'stat /share/home/unrelated')
+    rooted = state('after a lookup of an unrelated name from the share root')
+    control_reads = inside('control', 'cat /repo/hello.txt', check=False) == 'hello'
+    assert resets() == 1, 'inconclusive: the host lost filesystem events by itself'
+
+    # What checkouts do: enough changes at once that a listener which is slow
+    # to take them loses detail. The log counts resets at powers of two.
+    seed = share.parent/'seed'
+    for directory in range(40):
+        (seed/str(directory)).mkdir(parents=True)
+        for name in range(50):
+            (seed/str(directory)/str(name)).write_text('x')
+    work = share/'home/unrelated'
+    churn = [subprocess.Popen(['sh', '-c', 'while :; do cp -R "$1" "$2" && rm -rf "$2"; done',
+                               'churn', str(seed), str(work/str(writer))], start_new_session=True)
+             for writer in range(6)]
+    try:
+        walk_for(12)
+        inside('observer', 'stat /share/home/unrelated')
+    finally:
+        for writer in churn:
+            os.killpg(writer.pid, signal.SIGKILL)
+            writer.wait()
+    counted = [int(n) for n in re.findall(r'resets\S*?=\S*?(\d+)', re.sub(
+        r'\x1b\[[0-9;]*m', '', boot_log.read_text(errors='replace')))]
+    print(f'nested: 12s of six copies of 2,000 files on the Mac, {max(counted) - 1} or more resets', flush=True)
+    churned = state('after them')
+    control_reads = control_reads and inside('control', 'cat /repo/hello.txt', check=False) == 'hello'
+
+    gone = []
+    for snapshot in (quiet, notified, unvisited, visited, rooted, churned):
+        for name, points in snapshot.items():
+            gone += [f'{name}:{point}' for point in points if f'{name}:{point}' not in gone]
+    assert not gone, 'mounts lost from running containers: ' + ', '.join(gone)
+    assert control_reads, 'the control mount no longer reads'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin', default='target/release/examples/lighter-bench')
     parser.add_argument('--kernel', default='guest/out/Image')
+    parser.add_argument('--rootfs', default='guest/out/rootfs.ext4')
     parser.add_argument('--log-dir', default='.logs/fs-reset')
-    parser.add_argument('--modes', nargs='+', choices=['reset', 'overflow', 'expiry'],
-                        default=['reset', 'overflow', 'expiry'])
+    parser.add_argument('--modes', nargs='+', choices=['reset', 'overflow', 'expiry', 'nested'],
+                        default=['reset', 'overflow', 'expiry', 'nested'])
     args = parser.parse_args()
     logs = Path(args.log_dir).resolve()
     logs.mkdir(parents=True, exist_ok=True)
@@ -126,12 +273,19 @@ def main():
             root = Path(tmp)
             share = root/'share'
             share.mkdir()
-            run('cp', '-c', 'guest/out/rootfs.ext4', str(root/'rootfs.ext4'))
+            run('cp', '-c', args.rootfs, str(root/'rootfs.ext4'))
             env = dict(os.environ, LIGHTER_TEST_FS_RESET=str(root),
                        LIGHTER_FS_COOLDOWN_MS="0")
             if mode != "expiry":
                 for variable in ("ATTR", "ENTRY", "DIR_ENTRY", "NEGATIVE"):
                     env[f"LIGHTER_FS_{variable}_MS"] = "300000"
+            if mode == "nested":
+                env["LIGHTER_MEMORY_STEER"] = "0"
+                nested_fixtures(share)
+                for label, path in (('kernel', args.kernel), ('rootfs', args.rootfs)):
+                    with open(path, 'rb') as file:
+                        digest = hashlib.file_digest(file, 'sha256').hexdigest()
+                    print(f'nested: {label} sha256 {digest}', flush=True)
             socket = root/'docker.sock'
             docker = ['docker', '-H', f'unix://{socket}']
             command = [args.bin, '--kernel', args.kernel, '--disk', str(root/'rootfs.ext4'),
@@ -161,6 +315,10 @@ def main():
                             return answer == action
                         wait_for(acknowledged, 30)
                     host('prepare')
+                    if mode == 'nested':
+                        nested_probe(docker, share, host, logs/f'{mode}-boot.log')
+                        (root/'command').write_text('stop')
+                        continue
                     with (logs/f'{mode}-guest.err').open('w') as err:
                         guest = subprocess.Popen(docker + ['run', '--rm', '-i', '-v',
                             '/mnt/probe:/work', 'python:3.13-alpine', 'python', '-u', '-c', GUEST, mode],
