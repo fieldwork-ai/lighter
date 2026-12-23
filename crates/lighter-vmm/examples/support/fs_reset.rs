@@ -61,6 +61,8 @@ fn apply(root: &std::path::Path, sinks: &[Arc<Sink>], command: &str) -> std::io:
                 ("empty", ""),
                 ("gone", "gone"),
                 ("renamed", "rename"),
+                ("replaced", "first"),
+                ("replacement", "second"),
             ] {
                 std::fs::write(root.join(name), contents)?;
             }
@@ -82,6 +84,8 @@ fn apply(root: &std::path::Path, sinks: &[Arc<Sink>], command: &str) -> std::io:
             std::fs::write(root.join("dir/new"), "inside")?;
             std::fs::remove_file(root.join("gone"))?;
             std::fs::rename(root.join("renamed"), root.join("renamed-new"))?;
+            // The name stays and comes to mean another file.
+            std::fs::rename(root.join("replacement"), root.join("replaced"))?;
         }
         "reset" => {
             for sink in sinks {

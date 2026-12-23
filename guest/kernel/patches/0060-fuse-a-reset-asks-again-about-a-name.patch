@@ -1,0 +1,60 @@
+fuse: a reset of the cache asks again about a name it holds
+
+When the Mac loses track of what changed in a share, the host resets the
+guest's cache by advancing the epoch (patch 0028). A dentry from an earlier
+epoch was invalid there and then, without a question to the host, and the
+VFS drops an invalid dentry together with every mount at or under it. So a
+container's nested bind mounts vanished while it ran, at the next lookup
+through any directory above them, although nothing about them had changed:
+`docker inspect` still listed the mount, and writes went to the directory it
+had covered (issue #125; issue #70 was the same for a notification about one
+name).
+
+A positive dentry from an earlier epoch now takes the path an expired one
+does: the host is asked, and the dentry is kept if the name still means the
+same file and dropped if it does not. It takes the epoch read before the
+request, so a reset that arrives meanwhile still counts. A negative dentry
+is dropped, as before. There is no request more than there was, since a
+dropped name was looked up at its next use anyway.
+
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -228,11 +228,16 @@
+ 	struct fuse_mount *fm;
+ 	struct fuse_conn *fc;
+ 	struct fuse_inode *fi;
+-	int ret;
++	int epoch, ret;
+ 
++	/*
++	 * lighter: a name from an earlier epoch is asked about again, as one
++	 * whose time ran out is, and kept if it still means the same file.
++	 * Calling it invalid unasked has the VFS drop the dentry, and with it
++	 * every mount at or under it, in every container.
++	 */
+ 	fc = get_fuse_conn_super(dir->i_sb);
+-	if (entry->d_time < atomic_read(&fc->epoch))
+-		goto invalid;
++	epoch = atomic_read(&fc->epoch);
+ 
+ 	inode = d_inode_rcu(entry);
+ 	/*
+@@ -247,7 +252,8 @@
+ 	 */
+ 	if (inode && fuse_is_bad(inode))
+ 		goto invalid;
+-	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
++	else if (entry->d_time < epoch ||
++		 time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
+ 		 (flags & LOOKUP_REVAL) ||
+ 		 ((flags & (LOOKUP_EXCL | LOOKUP_RENAME_TARGET)) &&
+ 		  !(inode && get_fuse_conn(inode)->lighter_trust_dentries))) {
+@@ -302,6 +308,8 @@
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
++		/* The epoch the request began in: a reset since still counts. */
++		entry->d_time = epoch;
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
