@@ -188,21 +188,14 @@ pub fn machine() -> anyhow::Result<()> {
     // PyTorch on the Mac's GPU: the user's own torch, in their own Python,
     // when there is one. Held for the machine's life.
     let _mps = if config.mps {
-        match mps::find_python(&config.torch_python) {
-            Ok((python, version)) => match mps::Host::start(&python, &home) {
-                Ok(host) => {
-                    tracing::info!(python = %python.display(), torch = %version, port = host.port(), "pytorch device served by the Mac's torch");
-                    cmdline.push_str(&format!(" lighter.mps={}", host.port()));
-                    lighter_vmm::qos::register_accelerator_port(host.port());
-                    Some(host)
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "the pytorch host could not start; no lighter.sh/mps this run");
-                    None
-                }
-            },
+        match mps::Host::start(&config.torch_python, &home) {
+            Ok(host) => {
+                cmdline.push_str(&format!(" lighter.mps={}", host.port()));
+                lighter_vmm::qos::register_accelerator_port(host.port());
+                Some(host)
+            }
             Err(why) => {
-                tracing::info!(%why, "no torch with MPS on the Mac; no lighter.sh/mps this run");
+                tracing::info!(%why, "no torch on the Mac; no lighter.sh/mps this run");
                 None
             }
         }

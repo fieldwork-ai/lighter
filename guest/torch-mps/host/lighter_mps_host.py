@@ -264,6 +264,7 @@ def exit_with_parent():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--listen-fd", type=int, help="serve this listening socket instead; lighter opened it before torch was loaded")
     ap.add_argument("--device", default="mps")
     ap.add_argument("--exit-with-parent", action="store_true", help="exit at stdin's EOF; lighter holds the other end")
     args = ap.parse_args()
@@ -273,11 +274,15 @@ def main():
     DEVICE = args.device
     if DEVICE == "mps" and not torch.backends.mps.is_available():
         print("torch has no MPS on this machine", file=sys.stderr); sys.exit(2)
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", args.port))
-    srv.listen(16)
+    if args.listen_fd is not None:
+        srv = socket.socket(fileno=args.listen_fd)
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", args.port))
+        srv.listen(16)
     print(f"PORT {srv.getsockname()[1]}", flush=True)
+    print(f"TORCH {torch.__version__}", flush=True)
     while True:
         c, _ = srv.accept()
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

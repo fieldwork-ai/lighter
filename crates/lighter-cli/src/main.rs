@@ -492,7 +492,7 @@ fn start(timeout: Duration) -> anyhow::Result<std::process::ExitCode> {
     // produces a machine that exits immediately, and the log says less than
     // this does.
     let doctor_phase = lighter_vmm::boot_timing::Phase::new("cli_doctor");
-    let findings = doctor::run();
+    let findings = doctor::before_start();
     drop(doctor_phase);
     let docker_available = findings.iter().any(|f| f.what == "docker client" && f.ok);
     let blocking: Vec<_> = findings

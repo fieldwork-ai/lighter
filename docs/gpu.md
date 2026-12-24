@@ -118,7 +118,7 @@ The model crosses at the first run, when its input shapes are known: the Neural 
 
 ## PyTorch on the Mac's GPU: `--device lighter.sh/mps=all`
 
-A container's PyTorch gets `torch.device("mps")`, and every operator it runs there is executed by the Mac's own PyTorch on its GPU. Nothing is bundled on the host: lighter finds a Python whose `torch` has MPS (the first `python3` on PATH that does, or `lighter config --torch-python <path>`) and starts a small server in it; without one, the device is simply absent and `lighter start` says so. In the container, `pip install lighter-mps` (the wheels are carried in the guest and found offline through `PIP_FIND_LINKS`) and `import lighter_mps`; then `model.to("mps")` works as it would on the Mac, training included.
+A container's PyTorch gets `torch.device("mps")`, and every operator it runs there is executed by the Mac's own PyTorch on its GPU. Nothing is bundled on the host: lighter finds a Python whose `torch` has MPS (the first `python3` on PATH that does, or `lighter config --torch-python <path>`) and starts a small server in it. The Mac's PyTorch loads while the machine boots, and a container that asks for it sooner waits. With no torch on the Mac the device is absent; with one that does not load, the device is there and refuses connections. `lighter doctor` says why in either case. In the container, `pip install lighter-mps` (the wheels are carried in the guest and found offline through `PIP_FIND_LINKS`) and `import lighter_mps`; then `model.to("mps")` works as it would on the Mac, training included.
 
 ```bash
 docker run --rm --device lighter.sh/mps=all python:3.12-slim sh -c '

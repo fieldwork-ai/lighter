@@ -80,6 +80,16 @@ impl Finding {
 
 /// Runs every check.
 pub fn run() -> Vec<Finding> {
+    examine(true)
+}
+
+/// The same before a start, without loading the Mac's PyTorch: the machine
+/// does that itself, and its absence stops nothing.
+pub fn before_start() -> Vec<Finding> {
+    examine(false)
+}
+
+fn examine(pytorch: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     findings.push(match crate::installation::current() {
         Ok(_) => Finding::good("installation", crate::installation::describe()),
@@ -226,6 +236,8 @@ pub fn run() -> Vec<Finding> {
     });
     findings.push(if !config.mps {
         Finding::good("lighter.sh/mps", "off in the configuration")
+    } else if !pytorch {
+        Finding::good("lighter.sh/mps", "looked for as the machine starts")
     } else {
         match crate::mps::find_python(&config.torch_python) {
             Ok((python, version)) => Finding::good(
